@@ -705,7 +705,9 @@ class Gateway:
             except ValueError:
                 args = {"instruction": args}
         await self.broadcast({"type": "sophon_call", "name": name, "arguments": args})
-        self.decided = True
+        # A call made while the user is still talking answers what was said before; one made in the silence after the
+        # words (Sophon often answers before VAD_SILENCE_S has passed) is the decision on them.
+        self.decided = self.silence_s > 0 or not self.speech
         if self.decide_timer:
             self.decide_timer.cancel()
             self.decide_timer = None
@@ -780,6 +782,9 @@ class Gateway:
         outcome, finished = None, False
         try:
             await self.begin_task(instruction, self.last_speech_end, vision=True)
+            if self.speech:
+                # The user is talking (it may be "停"): the new task waits for the decision on those words too.
+                self.executor.may_act.clear()
             await self.front_send(
                 sophon.tool_result(
                     call_id,

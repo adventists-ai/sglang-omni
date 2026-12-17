@@ -144,6 +144,7 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
             running = await self.call("c1", "computer_task", {"instruction": "一直填"})
             executor = self.gateway.executor
             await self.gateway.on_mic(array("h", [2000] * 2048).tobytes())
+            await self.gateway.on_mic(bytes(4096))
             # Sophon answers while the VAD still counts the silence.
             await asyncio.wait_for(
                 await self.call("c2", "answer_confirmation", {"approve": True}), 2
@@ -154,6 +155,27 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(executor.may_act.is_set())  # no second wait for a decision
             self.assertIsNone(self.gateway.decide_timer)
             running.cancel()
+
+    async def test_a_task_started_while_the_user_talks_waits(self) -> None:
+        # Sophon's call for an earlier request arrives while the user is saying "停": the new task must not act.
+        FakeExecutor.block = True
+        with patch.object(sophon, "DECIDE_S", 30):
+            await self.gateway.on_mic(array("h", [2000] * 2048).tobytes())
+            running = await self.call(
+                "c1", "computer_task", {"instruction": "只用左和下"}
+            )
+            executor = self.gateway.executor
+            self.assertFalse(executor.may_act.is_set())
+            for _ in range(6):
+                await self.gateway.on_mic(bytes(4096))
+            # The call came during the words, so it is not the decision on them.
+            self.assertFalse(executor.may_act.is_set())
+            self.assertIsNotNone(self.gateway.decide_timer)
+            stop = await self.call("c2", "stop_task", {})
+            await asyncio.wait_for(
+                asyncio.gather(running, stop, return_exceptions=True), 2
+            )
+            self.assertTrue(executor.stopped.is_set())
 
     async def test_no_voice_keeps_the_task_paused(self) -> None:
         FakeExecutor.block = True
