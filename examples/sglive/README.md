@@ -50,6 +50,24 @@ Environment:
 Without a microphone: `python tests/voice_run.py ws://127.0.0.1:8900/ws <wav dir> form_confirm` plays recorded
 utterances at real-time pace (`tests/make_wavs.py` synthesizes them with a Qwen3-TTS server).
 
+## Sophon-Realtime v2 as the voice and the brain
+
+[Sophon-Realtime v2](https://github.com/adventists-ai/sophon-realtime) is a full-duplex speech-in, speech-out model that thinks while it speaks. Point `FRONT_WS` at its `/v1/realtime` endpoint and set `SOPHON_MODE`:
+
+* `SOPHON_MODE=front`: the gateway keeps its ASR, router and executor; Sophon is the voice. It sees a screen frame every few seconds and is told what the executor did (`session.note`), so what it says matches what was done.
+* `SOPHON_MODE=brain`: no ASR and no router. Sophon hears the user and decides by calling three tools: `computer_task(instruction)` (a new call replaces the running task), `stop_task()` and `answer_confirmation(approve)`. The task is handed off at once, so Sophon keeps listening for "stop", "confirm" or a change of plan while the executor works; words spoken during a task pause the executor until Sophon decides (`SOPHON_DECIDE_S`, 4 s). The outcome and the confirmation question are spoken verbatim (`session.say`), in the language of the request.
+
+```bash
+SOPHON_MODE=brain FRONT_WS=ws://<sophon-host>/v1/realtime SOPHON_API_KEY=<key if required> \
+EXECUTOR_BASE_URL=<chat completions with vision> EXECUTOR_MODEL=<model> \
+python -m uvicorn gateway.server:app --host 127.0.0.1 --port 8900
+```
+
+* The executor can be any vision model above; Sophon's own thinker works too (`EXECUTOR_MODEL=sophon-thinker` on a self-hosted Sophon). `EXECUTOR_STEP_HINT` adds a line to every step and `EXECUTOR_EXTRA_BODY` (JSON) extra fields to every request; in browser mode each step also names the focused field.
+* On a self-hosted Sophon engine, `DIRECT_TOOLS=answer_confirmation,stop_task` makes the answers to "confirm", "cancel" and "stop" sound at once, without a second thinking pass.
+* When the user talks over the voice, the engine cancels the reply and the browser drops the audio it still has queued (`front_audio_clear`).
+* Tests without model services: `python -m pytest tests/test_sophon.py`.
+
 ## Desktop setup
 
 Use the gateway dependencies above. Install the additional packages for the machine you want to control. Desktop mode does not need a Chromium download.

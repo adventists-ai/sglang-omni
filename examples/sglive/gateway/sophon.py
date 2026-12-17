@@ -1,0 +1,232 @@
+"""Sophon-Realtime v2 on SGLive: as the voice (SOPHON_MODE=front) or as the voice and the brain (SOPHON_MODE=brain).
+
+front  The gateway keeps its ASR, router and executor. Sophon is the voice: it hears the user, sees a screen frame every
+       few seconds, and is told what the executor did (session.note) so that what it says matches what is done.
+brain  No ASR and no router. Sophon hears the user and decides by calling tools (computer_task, stop_task,
+       answer_confirmation); the gateway runs the executor and returns its outcome as the tool result.
+
+Protocol: sophon-realtime v2/engine/gateway.py, a subset of OpenAI Realtime plus tool_call / tool_result, session.say,
+session.note and input_image_buffer.append. Point FRONT_WS at a Sophon /v1/realtime (self-hosted, or
+wss://api.adventists.cn/sophon/v1/realtime?model=sophon-realtime-v2 with SOPHON_API_KEY).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import time
+
+MODE = os.environ.get("SOPHON_MODE", "").strip().lower()
+if MODE not in ("", "front", "brain"):
+    raise ValueError(f"SOPHON_MODE must be front or brain, not {MODE!r}")
+API_KEY = os.environ.get("SOPHON_API_KEY", "").strip()
+VOICE = os.environ.get("SOPHON_VOICE", "").strip()
+# A progress note at most this often while the executor acts, so Sophon can say where the task is.
+NOTE_PERIOD_S = float(os.environ.get("SOPHON_NOTE_PERIOD_S", "2"))
+# brain: after the user speaks during a task, the executor stays paused until Sophon decides (a tool call) or this many seconds pass.
+DECIDE_S = float(os.environ.get("SOPHON_DECIDE_S", "4"))
+
+FRONT_INSTRUCTIONS = (
+    "你是一个电脑操作助手的声音。另一个执行器在替用户点击和打字，你能看到屏幕。"
+    "用户提出要求时，用一句很短的话回应，然后安静等待。"
+    "系统备注会告诉你执行器实际做了什么：只按备注如实说，不要编造屏幕上没有的内容，"
+    "备注没说完成就不要说完成。Reply in the user's language."
+)
+BRAIN_INSTRUCTIONS = (
+    "你是一个能操作电脑浏览器的语音助手，你能看到屏幕截图。"
+    "用户要你在电脑上做事（点击、填写、搜索、打开页面、阅读网页内容、打字）时，调用 computer_task，"
+    "把要做的事完整写进 instruction，保留用户给的名字、邮箱、选项等原话；然后用一句短话告诉用户你开始做了。"
+    "用户中途改主意（例如「等等，改成……」），再调用一次 computer_task 写清新的要求，它会替换正在做的任务。"
+    "用户让你停下、别动、算了时，调用 stop_task。"
+    "执行器需要确认时会告诉你：用户同意（确认、可以、好的）就调用 answer_confirmation 并设 approve=true，"
+    "用户拒绝（取消、不可以、不要）就设 approve=false。"
+    "只是闲聊，或者问屏幕上现在是什么，就直接回答，不要调用工具。"
+    "工具结果没说完成，就不要说已经完成；读给用户听的内容只能来自工具结果。"
+    "Always reply in the language the user speaks: if the user speaks English, every sentence is in English."
+)
+# Rare names the user may say; the same list SGLive gives its ASR fix-up (VOCABULARY).
+_VOCAB = os.environ.get("VOCABULARY", "SGLang, vLLM").strip()
+if _VOCAB:
+    BRAIN_INSTRUCTIONS += (
+        f"用户可能说到这些专有名词，听到相近的发音就按这个写：{_VOCAB}。"
+    )
+TOOLS = [
+    {
+        "type": "function",
+        "name": "computer_task",
+        "description": "Hand a task to the executor that sees the screen and uses the mouse and keyboard. "
+        "Returns what was done, or the text that was asked for. A new call replaces the running task.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "instruction": {
+                    "type": "string",
+                    "description": "The complete task in the user's words, with every name, value and choice they gave",
+                }
+            },
+            "required": ["instruction"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "stop_task",
+        "description": "Stop the running task at once.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "type": "function",
+        "name": "answer_confirmation",
+        "description": "Give the user's answer to the executor's request for confirmation before a send, submit, delete or payment.",
+        "parameters": {
+            "type": "object",
+            "properties": {"approve": {"type": "boolean"}},
+            "required": ["approve"],
+        },
+    },
+]
+
+
+def headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
+
+
+def session_update() -> dict:
+    session: dict = {
+        "instructions": BRAIN_INSTRUCTIONS if MODE == "brain" else FRONT_INSTRUCTIONS
+    }
+    if MODE == "brain":
+        session["tools"] = TOOLS
+    if VOICE:
+        session["voice"] = VOICE
+    return {"type": "session.update", "event_id": "gw-cfg", "session": session}
+
+
+def image(jpeg_b64: str) -> dict:
+    return {
+        "type": "input_image_buffer.append",
+        "image": "data:image/jpeg;base64," + jpeg_b64,
+    }
+
+
+def note(text: str) -> dict:
+    return {"type": "session.note", "text": text[:600]}
+
+
+def say(text: str) -> dict:
+    return {"type": "session.say", "text": text[:2000]}
+
+
+def tool_result(
+    call_id: str,
+    output: str,
+    final: bool = True,
+    say: str | None = None,
+    speak: bool = True,
+) -> dict:
+    """say: words to speak verbatim as the call's answer. The engine uses them for the tools in its DIRECT_TOOLS
+    (run it with DIRECT_TOOLS=answer_confirmation,stop_task), so the answer to "confirm", "cancel" or "stop" is spoken at
+    once instead of after a second thinking pass; for other tools Sophon answers from output as usual.
+    speak=False: nothing more is said for this call (Sophon has already answered it while the call was being made).
+    """
+    event = {
+        "type": "tool_result",
+        "call_id": call_id,
+        "output": output[:4000],
+        "final": final,
+    }
+    if say:
+        event["say"] = say[:2000]
+    if not speak:
+        event["speak"] = False
+    return event
+
+
+def lang_of(text: str) -> str:
+    """zh when the text has any CJK character, else en: the language of spoken prompts the gateway writes itself."""
+    return "zh" if re.search(r"[\u3400-\u9fff]", text or "") else "en"
+
+
+def describe(action: dict, done: bool = True, lang: str = "zh") -> str:
+    """One short line for a note: what the executor just did (done) or is about to do."""
+    kind = action.get("action", "")
+    what = action.get("element") or action.get("label") or action.get("target") or ""
+    if lang == "en":
+        if kind in ("type", "type_text"):
+            return f'{"typed" if done else "type"} "{str(action.get("text", ""))[:60]}"'
+        if kind in ("click", "left_click", "double_click"):
+            return (
+                f'{"clicked" if done else "click"} "{what}"'
+                if what
+                else ("clicked on the screen" if done else "click on the screen")
+            )
+        if kind == "select":
+            return f'{"selected" if done else "select"} "{action.get("option", "")}"'
+        if kind in ("goto", "open_url"):
+            return f'{"opened" if done else "open"} {action.get("url", "")}'
+        if kind in ("press_key", "key", "enter"):
+            return f'{"pressed" if done else "press"} {action.get("key", kind)}'
+        if kind == "scroll":
+            return "scrolled the page" if done else "scroll the page"
+        return kind or "one step"
+    verb = "了" if done else ""
+    if kind in ("type", "type_text"):
+        return f"输入{verb}「{str(action.get('text', ''))[:60]}」"
+    if kind in ("click", "left_click", "double_click"):
+        return f"点击{verb}「{what}」" if what else f"点击{verb}屏幕上的一处"
+    if kind == "select":
+        return f"选择{verb}「{action.get('option', '')}」"
+    if kind in ("goto", "open_url"):
+        return f"打开了 {action.get('url', '')}"
+    if kind in ("press_key", "key", "enter"):
+        return f"按了 {action.get('key', kind)}"
+    if kind == "scroll":
+        return "滚动了页面"
+    return kind or "做了一步操作"
+
+
+def confirm_prompt(action: dict, lang: str) -> str:
+    """Spoken (session.say) when the executor stops before a send, submit, delete or payment."""
+    if lang == "en":
+        what = describe(action, done=False, lang="en")
+        return f"{what[:1].upper()}{what[1:]} now? Please confirm or cancel."
+    return f"现在{describe(action, done=False)}吗？请说确认或者取消。"
+
+
+# brain: after "confirm", the tool result waits this long for the task's outcome, so Sophon can say it in one reply.
+CONFIRM_WAIT_S = float(os.environ.get("SOPHON_CONFIRM_WAIT_S", "6"))
+APPROVED_DONE = {
+    "zh": "用户已确认，这一步已经做完。用一两句话把执行器的结果告诉用户。执行器的结果：",
+    "en": "The user confirmed and the step is done. Tell the user the executor's result in one or two sentences. The executor's result: ",
+}
+# Tool results for answer_confirmation, in the task's language. APPROVED is used when the confirmed step is still
+# running after CONFIRM_WAIT_S: it says so, because Sophon otherwise announced "Done! The form has been submitted"
+# before anything was clicked; the outcome is then spoken (session.say) when it comes.
+APPROVED = {
+    "zh": "用户已确认。执行器正在做这一步，还没有完成，结果马上由系统播报。现在不要说话。",
+    "en": "The user confirmed. The executor is doing this step now and has not finished; the system will announce the result in a moment. Do not say anything now.",
+}
+REFUSED = {
+    "zh": "已取消这一步，没有执行。用一句很短的话告诉用户已经取消。",
+    "en": "This step was cancelled and not carried out. Tell the user in one short sentence that it was cancelled.",
+}
+# Spoken verbatim (tool_result say) when the engine treats the tool as direct.
+SAY_STOPPED = {"zh": "好的，停下了。", "en": "OK, I've stopped."}
+SAY_APPROVED = {
+    "zh": "好的。",
+    "en": "OK.",
+}  # the confirmed step is still running; its outcome is announced when it comes
+NO_CONFIRMATION = "现在没有需要确认的操作。"
+
+
+class Throttle:
+    """Lets a progress note through at most once per period."""
+
+    def __init__(self, period: float) -> None:
+        self.period, self.last = period, 0.0
+
+    def ready(self) -> bool:
+        now = time.monotonic()
+        if now - self.last >= self.period:
+            self.last = now
+            return True
+        return False

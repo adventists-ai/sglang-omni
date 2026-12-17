@@ -37,7 +37,7 @@ const $ = (id) => document.getElementById(id);
 const ws = new WebSocket(`ws://${location.host}/ws`);
 ws.binaryType = "arraybuffer";
 const overlay = $("overlay").getContext("2d");
-let marks = [], playCtx = null, playAt = 0, confirmationId;
+let marks = [], playCtx = null, playAt = 0, playing = [], confirmationId;
 $("screen").onload = () => {
   const { naturalWidth: width, naturalHeight: height } = $("screen");
   if (overlay.canvas.width !== width || overlay.canvas.height !== height) {
@@ -74,6 +74,13 @@ function playPcm(b64) {
   buffer.getChannelData(0).set(Float32Array.from(pcm, (v) => v / 32768));
   const source = playCtx.createBufferSource(); source.buffer = buffer; source.connect(playCtx.destination);
   playAt = Math.max(playAt, playCtx.currentTime); source.start(playAt); playAt += buffer.duration;
+  playing.push(source); source.onended = () => { playing = playing.filter((x) => x !== source); };
+}
+
+function clearPcm() {
+  // the voice was interrupted: stop what is playing and drop what is queued
+  playing.forEach((source) => { try { source.stop(); } catch (e) {} });
+  playing = []; if (playCtx) playAt = playCtx.currentTime;
 }
 
 function showMetrics(summary) {
@@ -91,6 +98,7 @@ ws.onmessage = (message) => {
     return;
   }
   if (e.type === "front_audio") { playPcm(e.pcm); return; }
+  if (e.type === "front_audio_clear") { clearPcm(); return; }
   if (e.type === "front_text") { caption(e.text, "front"); return; }
   if (e.type === "user_text" && !e.partial) caption("你: " + e.text, "you");
   if (e.type === "task") $("task").textContent = e.text;

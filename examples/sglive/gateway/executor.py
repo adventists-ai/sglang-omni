@@ -98,6 +98,11 @@ KEPT_TURNS = 8
 # Note (Jiaxin Deng): after Freefall's planner. One screenshot step costs about 0.5 s before its first token, so a form
 # of six fields filled one call per step spends 3 s only on looking.
 CALLS_PER_STEP = int(os.environ.get("CALLS_PER_STEP", "4"))
+# Extra fields for every Chat Completions request, for example {"modalities": ["text"]} for a speech-out model.
+EXTRA_BODY = json.loads(os.environ.get("EXECUTOR_EXTRA_BODY") or "{}")
+# Appended to every step's request text, for models that need a nudge (for example to write all lines of a step at once).
+STEP_HINT = os.environ.get("EXECUTOR_STEP_HINT", "").strip()
+FOCUS_JS = "()=>{const e=document.activeElement;if(!e||e===document.body)return '';const l=(e.labels&&e.labels[0]&&e.labels[0].innerText)||e.getAttribute('aria-label')||e.placeholder||e.name||e.id||e.tagName;return l.trim().slice(0,60)}"
 # A whole card-game turn (five cards, a target each, end turn) fits in one reply.
 MAX_LINES = 12
 BATCH_RULE = (
@@ -545,6 +550,16 @@ class Executor:
             f"Request: {task}\n{await self.tabs.describe()}\n{controls and 'Controls:' + chr(10) + controls}Previous actions:\n"
             + ("\n".join(history[-12:]) or "none")
         )
+        if not DESKTOP:
+            # A click that focused a text field barely changes the screenshot; saying so keeps the model from clicking it again.
+            try:
+                focused = await self.page.evaluate(FOCUS_JS)
+            except Exception:
+                focused = ""
+            if focused:
+                text += f"\n(Focused field: {focused}.)"
+        if STEP_HINT:
+            text += "\n" + STEP_HINT
         pending, yielded = "", 0
         async with aclosing(self.deltas(client, image, text)) as deltas:
             async for delta in deltas:
@@ -625,6 +640,7 @@ class Executor:
                 },
             ],
             "stream": True,
+            **EXTRA_BODY,
         }
         async with client.stream(
             "POST",
