@@ -216,6 +216,29 @@ SAY_APPROVED = {
     "en": "OK.",
 }  # the confirmed step is still running; its outcome is announced when it comes
 NO_CONFIRMATION = "现在没有需要确认的操作。"
+# The confirmed step ended without finishing (refused in the page, the step limit, an error): said as it is, never as done.
+APPROVED_NOT_DONE = {
+    "zh": "用户已确认，但这一步没有完成。用一两句话如实告诉用户。执行器的结果：",
+    "en": "The user confirmed, but the step did not complete. Tell the user so in one or two sentences. The executor's result: ",
+}
+# Spoken by the gateway when a task ends without an answer of the executor's own, in the task's language.
+SAY_DONE = {"zh": "做完了。", "en": "Done."}
+SAY_DECLINED = {
+    "zh": "好的，没有提交。",
+    "en": "OK, I didn't submit it.",
+}  # cancelled in the page
+SAY_UNFINISHED = {
+    "zh": "这个任务没有做完，我先停在这里。",
+    "en": "I couldn't finish this task, so I stopped here.",
+}  # the step limit
+SAY_FAILED = {
+    "zh": "执行出错了，任务没有做完。",
+    "en": "Something went wrong, and the task did not finish.",
+}
+SAY_STOPPED_OFFLINE = {
+    "zh": "刚才连接断了一下，没听清你说的话，我先把任务停下了。",
+    "en": "The connection dropped for a moment and I may have missed what you said, so I stopped the task.",
+}
 
 
 class Throttle:

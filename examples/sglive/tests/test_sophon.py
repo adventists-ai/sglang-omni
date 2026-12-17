@@ -11,9 +11,15 @@ from gateway.executor import Tabs
 
 
 class FakeExecutor:
-    """Stands in for the screenshot executor: emits one action, then finishes (or waits to be stopped)."""
+    """Stands in for the screenshot executor: emits one action, then finishes (or waits to be stopped).
+
+    Like the real one it emits declined, not done, when a confirmation is refused, and returns without a done event at the
+    step limit (no_done) or raises (fail).
+    """
 
     block = False
+    no_done = False
+    fail: Exception | None = None
     after_confirm: asyncio.Event | None = (
         None  # set: the step after a confirmation waits for it
     )
@@ -43,10 +49,16 @@ class FakeExecutor:
         if "submit" in task and not await self.confirm(
             {"action": "click", "label": "Submit"}
         ):
-            await self.emit({"type": "done", "answer": "表单没有提交。"})
+            await self.emit(
+                {"type": "declined", "action": {"action": "click", "label": "Submit"}}
+            )
             return
         if FakeExecutor.after_confirm:
             await FakeExecutor.after_confirm.wait()
+        if FakeExecutor.fail:
+            raise FakeExecutor.fail
+        if FakeExecutor.no_done:
+            return
         await self.emit({"type": "done", "answer": "名字已经填好了。"})
 
 
@@ -60,6 +72,7 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
             p.start()
             self.addCleanup(p.stop)
         FakeExecutor.block, FakeExecutor.after_confirm = False, None
+        FakeExecutor.no_done, FakeExecutor.fail = False, None
         self.gateway = server.Gateway()
         await self.gateway.http.aclose()
         self.gateway.tabs = Tabs([AsyncMock()])
@@ -88,6 +101,110 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
         )
         await asyncio.sleep(0.05)
         return task
+
+    async def speak(self, chunks_of_silence: int = 6) -> None:
+        await self.gateway.on_mic(array("h", [2000] * 2048).tobytes())
+        for _ in range(chunks_of_silence):
+            await self.gateway.on_mic(bytes(4096))
+
+    async def test_step_limit_is_not_announced_as_done(self) -> None:
+        FakeExecutor.no_done = True
+        task = await self.call("c1", "computer_task", {"instruction": "search SGLang"})
+        await asyncio.wait_for(task, 2)
+        self.assertEqual(self.says(), [sophon.SAY_UNFINISHED["en"]])
+
+    async def test_cancel_in_the_page_is_not_announced_as_done(self) -> None:
+        task = await self.call("c1", "computer_task", {"instruction": "填完 submit"})
+        self.gateway.pending_confirm.set_result(
+            False
+        )  # the Cancel button, not the voice
+        await asyncio.wait_for(task, 2)
+        self.assertEqual(self.says()[-1], sophon.SAY_DECLINED["zh"])
+
+    async def test_error_after_confirmation_is_not_done(self) -> None:
+        FakeExecutor.fail = RuntimeError("page crashed")
+        task = await self.call(
+            "c1", "computer_task", {"instruction": "Fill it in and submit"}
+        )
+        reply = await self.call("c2", "answer_confirmation", {"approve": True})
+        await asyncio.wait_for(asyncio.gather(task, reply), 2)
+        result = self.results()["c2"]
+        self.assertTrue(result["output"].startswith(sophon.APPROVED_NOT_DONE["en"]))
+        self.assertEqual(result["say"], sophon.SAY_FAILED["en"])
+        errors = [
+            c.args[0]
+            for c in self.gateway.broadcast.call_args_list
+            if c.args[0]["type"] == "error"
+        ]
+        self.assertIn("page crashed", errors[-1]["message"])
+
+    async def test_a_decision_before_the_silence_resumes_at_once(self) -> None:
+        FakeExecutor.block = True
+        with patch.object(sophon, "DECIDE_S", 30):
+            running = await self.call("c1", "computer_task", {"instruction": "一直填"})
+            executor = self.gateway.executor
+            await self.gateway.on_mic(array("h", [2000] * 2048).tobytes())
+            # Sophon answers while the VAD still counts the silence.
+            await asyncio.wait_for(
+                await self.call("c2", "answer_confirmation", {"approve": True}), 2
+            )
+            self.assertFalse(executor.may_act.is_set())
+            for _ in range(6):
+                await self.gateway.on_mic(bytes(4096))
+            self.assertTrue(executor.may_act.is_set())  # no second wait for a decision
+            self.assertIsNone(self.gateway.decide_timer)
+            running.cancel()
+
+    async def test_no_voice_keeps_the_task_paused(self) -> None:
+        FakeExecutor.block = True
+        with patch.object(sophon, "DECIDE_S", 0.05):
+            running = await self.call("c1", "computer_task", {"instruction": "一直填"})
+            executor, front = self.gateway.executor, self.gateway.front
+            self.gateway.front_lost()
+            self.assertFalse(executor.may_act.is_set())
+            await asyncio.sleep(0.1)
+            self.assertFalse(executor.may_act.is_set())
+            await self.gateway.front_ready(front)  # nothing was said meanwhile
+            self.assertTrue(executor.may_act.is_set())
+            self.gateway.front_lost()
+            await self.speak()  # "停" while nobody listens
+            await asyncio.sleep(0.1)
+            self.assertFalse(executor.may_act.is_set())
+            await self.gateway.front_ready(front)
+            await asyncio.wait_for(asyncio.gather(running, return_exceptions=True), 2)
+            self.assertTrue(executor.stopped.is_set())
+            self.assertEqual(self.says(), [sophon.SAY_STOPPED_OFFLINE["zh"]])
+
+    async def test_a_failed_action_is_not_reported_as_done(self) -> None:
+        await self.gateway.on_executor_event(
+            {
+                "type": "action",
+                "t": 0,
+                "px": None,
+                "step": 1,
+                "model_ms": 1.0,
+                "exec_ms": 1.0,
+                "prompt_tokens": None,
+                "failed": True,
+                "action": {"action": "select", "option": "Large"},
+            }
+        )
+        notes = [e["text"] for e in self.sent if e["type"] == "session.note"]
+        self.assertEqual(notes, ["执行器想选择「Large」，但没有成功"])
+
+    async def test_front_mode_prompt_in_the_request_language(self) -> None:
+        with patch.object(sophon, "MODE", "front"):
+            self.gateway.pending = asyncio.current_task()
+            await self.gateway.begin_task(
+                "Fill in the form and submit it", None, vision=False
+            )
+            confirm = asyncio.create_task(
+                self.gateway.ask_confirm({"action": "click", "label": "Submit"})
+            )
+            await asyncio.sleep(0.05)
+            self.gateway.pending_confirm.set_result(False)
+            await confirm
+        self.assertEqual(self.says(), ['Click "Submit" now? Please confirm or cancel.'])
 
     async def test_task_result_is_the_executor_answer(self) -> None:
         task = await self.call(
