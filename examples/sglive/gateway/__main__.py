@@ -25,6 +25,17 @@ OPTIONS = [
     ),
     ("--sophon-voice", "SOPHON_VOICE", "voice name sent in session.update"),
     (
+        "--sophon-announce",
+        "SOPHON_ANNOUNCE",
+        "what is said when a task ends: all (the executor's answer), smart (the answer only when it adds "
+        "something, else Done.), quiet (as smart, but a repeat is not said at all)",
+    ),
+    (
+        "--sophon-repeat-threshold",
+        "SOPHON_REPEAT_THRESHOLD",
+        "smart / quiet: the share of new words an answer needs to be said (0.5)",
+    ),
+    (
         "--sophon-decide-s",
         "SOPHON_DECIDE_S",
         "brain: seconds the executor stays paused after the user speaks (4)",
@@ -61,7 +72,10 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8900)
     for option, variable, text in OPTIONS:
-        choices = ["front", "brain"] if variable == "SOPHON_MODE" else None
+        choices = {
+            "SOPHON_MODE": ["front", "brain"],
+            "SOPHON_ANNOUNCE": ["all", "smart", "quiet"],
+        }.get(variable)
         parser.add_argument(option, choices=choices, help=f"{text} [{variable}]")
     for option, variable, text in FLAGS:
         parser.add_argument(option, action="store_true", help=f"{text} [{variable}=1]")

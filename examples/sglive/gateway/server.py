@@ -119,6 +119,12 @@ class Gateway:
         self.task_end: str | None = None
         # brain: the user spoke while the voice was disconnected.
         self.heard_offline = False
+        # What Sophon said, as (time, text) pieces: an outcome that only repeats it (or the request) is not said again.
+        self.voice_log: collections.deque[tuple[float, str]] = collections.deque(
+            maxlen=400
+        )
+        self.task_instruction = ""
+        self.task_said_from = 0.0
         self.http = httpx.AsyncClient(timeout=60)
         self.speech: list[bytes] = []
         self.preroll: collections.deque[bytes] = collections.deque(maxlen=2)
@@ -216,7 +222,15 @@ class Gateway:
                     )
                 )
             elif event["type"] == "done" and sophon.MODE == "front" and event["answer"]:
-                await self.front_send(sophon.say(event["answer"]))
+                text = sophon.announcement(
+                    event["answer"],
+                    True,
+                    self.task_lang,
+                    self.task_text or "",
+                    self.said_since(self.task_said_from),
+                )
+                if text:
+                    await self.front_send(sophon.say(text))
         if event["type"] != "frame":
             await self.broadcast(event)
 
@@ -328,6 +342,7 @@ class Gateway:
         self.task, self.task_text = asyncio.current_task(), text
         # The confirmation question is spoken in the request's language.
         self.task_lang = sophon.lang_of(text)
+        self.task_said_from = (since or time.perf_counter()) - 1.0
         self.task_target = self.input_target, self.input_focus
         self.pending = None
         self.speech_end, self.last_action_t = since, None
@@ -677,6 +692,7 @@ class Gateway:
                         elif kind == "response.output_audio_transcript.delta" or (
                             sophon.MODE and kind == "response.output_text.delta"
                         ):
+                            self.voice_log.append((time.perf_counter(), event["delta"]))
                             await self.broadcast(
                                 {"type": "front_text", "text": event["delta"]}
                             )
@@ -761,7 +777,17 @@ class Gateway:
                             if finished
                             else sophon.APPROVED_NOT_DONE
                         )
-                        output, say = prefix[self.task_lang] + outcome, outcome
+                        output = prefix[self.task_lang] + outcome
+                        say = (
+                            sophon.announcement(
+                                outcome,
+                                finished,
+                                self.task_lang,
+                                self.task_instruction,
+                                self.said_since(self.task_said_from),
+                            )
+                            or sophon.SAY_DONE[self.task_lang]
+                        )
             else:
                 output = sophon.NO_CONFIRMATION
             self.release()
@@ -778,6 +804,9 @@ class Gateway:
         self.pending = asyncio.current_task()
         self.last_answer = self.task_end = None
         self.task_lang = sophon.lang_of(instruction)
+        self.task_instruction = instruction
+        # Sophon's acknowledgement starts after the request's end, before or while the call is made.
+        self.task_said_from = (self.last_speech_end or time.perf_counter()) - 1.0
         self.task_refused = False
         outcome, finished = None, False
         try:
@@ -828,7 +857,19 @@ class Gateway:
                         else f"执行器停下了，任务没有完成：{outcome}"
                     )
                 )
-                await self.front_send(sophon.say(outcome))
+                text = sophon.announcement(
+                    outcome,
+                    finished,
+                    self.task_lang,
+                    instruction,
+                    self.said_since(self.task_said_from),
+                )
+                if text:
+                    await self.front_send(sophon.say(text))
+
+    def said_since(self, t: float) -> str:
+        """What Sophon said since perf_counter time t."""
+        return "".join(text for at, text in self.voice_log if at >= t)
 
     def task_outcome(self) -> tuple[str | None, bool]:
         """What to say when the executor returns, and whether the task finished. run() also returns without a done event,

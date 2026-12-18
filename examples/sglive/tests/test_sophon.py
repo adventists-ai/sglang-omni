@@ -66,6 +66,9 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.patches = [
             patch.object(sophon, "MODE", "brain"),
+            patch.object(
+                sophon, "ANNOUNCE", "all"
+            ),  # the outcome as it is; the smart mode has its own tests
             patch.object(server, "Executor", FakeExecutor),
         ]
         for p in self.patches:
@@ -228,6 +231,16 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
             await confirm
         self.assertEqual(self.says(), ['Click "Submit" now? Please confirm or cancel.'])
 
+    async def test_a_repeated_outcome_is_just_done(self) -> None:
+        with patch.object(sophon, "ANNOUNCE", "smart"):
+            task = await self.call(
+                "c1", "computer_task", {"instruction": "名字已经填好"}
+            )
+            await asyncio.wait_for(task, 2)
+        self.assertEqual(
+            self.says()[-1], "做完了。"
+        )  # the executor's answer only repeats the request
+
     async def test_task_result_is_the_executor_answer(self) -> None:
         task = await self.call(
             "c1", "computer_task", {"instruction": "名字填 Ada Lovelace"}
@@ -385,6 +398,49 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
                 executor.may_act.is_set()
             )  # a remark, not a command: the task goes on
             running.cancel()
+
+
+class AnnouncementTest(unittest.TestCase):
+    def test_a_repeat_becomes_done(self) -> None:
+        request = "Fill in the form: the name is Ada Lovelace, then submit it."
+        said = "On it."
+        answer = "The form has been successfully submitted with Ada Lovelace's details."
+        self.assertLess(sophon.novelty(answer, request, said), 0.5)
+        self.assertEqual(
+            sophon.announcement(answer, True, "en", request, said, mode="smart"),
+            "Done.",
+        )
+        self.assertIsNone(
+            sophon.announcement(answer, True, "en", request, said, mode="quiet")
+        )
+        self.assertEqual(
+            sophon.announcement(answer, True, "en", request, said, mode="all"), answer
+        )
+        self.assertEqual(
+            sophon.announcement(
+                "表单已经提交了，名字是 Ada。",
+                True,
+                "zh",
+                "帮我把表单填好提交，名字写 Ada",
+                "好的。",
+                mode="smart",
+            ),
+            "做完了。",
+        )
+
+    def test_new_content_and_failures_are_said(self) -> None:
+        paragraph = (
+            "SGLang is an open-source serving framework for large language models."
+        )
+        request = "Search SGLang and read me the first paragraph."
+        self.assertEqual(
+            sophon.announcement(paragraph, True, "en", request, mode="quiet"), paragraph
+        )
+        unfinished = sophon.SAY_UNFINISHED["en"]
+        self.assertEqual(
+            sophon.announcement(unfinished, False, "en", unfinished, mode="quiet"),
+            unfinished,
+        )
 
 
 class SophonEventsTest(unittest.TestCase):

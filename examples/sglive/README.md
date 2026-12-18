@@ -66,6 +66,7 @@ SOPHON_API_KEY=<key if required> python -m gateway --sophon-mode brain \
 `python -m gateway --help` lists the options. Each one sets the environment variable of the same meaning, so the variables above keep working and an option wins over its variable; API keys stay in the environment.
 
 * The executor can be any vision model above; Sophon's own thinker works too (`--executor-model sophon-thinker` on a self-hosted Sophon). `EXECUTOR_STEP_HINT` adds a line to every step and `EXECUTOR_EXTRA_BODY` (JSON) extra fields to every request; in browser mode each step also names the focused field.
+* The voice is terse (JARVIS-like): a few words to acknowledge a request. When a task ends, `--sophon-announce` decides what is said: `smart` (default) says the executor's answer only when at least `--sophon-repeat-threshold` (0.5) of its words are new, not in the request or in what Sophon already said, and otherwise just "Done."; `quiet` says nothing for such a repeat; `all` always says the answer. Unfinished, refused and failed tasks are always announced.
 * On a self-hosted Sophon engine, `DIRECT_TOOLS=answer_confirmation,stop_task` makes the answers to "confirm", "cancel" and "stop" sound at once, without a second thinking pass.
 * When the user talks over the voice, the engine cancels the reply and the browser drops the audio it still has queued (`front_audio_clear`).
 * Tests without model services: `python -m pytest tests/test_sophon.py tests/test_cli.py`.

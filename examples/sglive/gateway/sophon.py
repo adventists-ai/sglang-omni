@@ -26,16 +26,24 @@ NOTE_PERIOD_S = float(os.environ.get("SOPHON_NOTE_PERIOD_S", "2"))
 # brain: after the user speaks during a task, the executor stays paused until Sophon decides (a tool call) or this many seconds pass.
 DECIDE_S = float(os.environ.get("SOPHON_DECIDE_S", "4"))
 
+# The voice of both modes is terse, like JARVIS: a few words to acknowledge, nothing that repeats the user or announces a plan.
+STYLE = (
+    "说话风格像钢铁侠的 JARVIS：沉着、简洁、礼貌。一次只说一句很短的话（一般不超过八个词），"
+    "不复述用户刚说的话，不解释你打算怎么做，不说「如果……我会……」。"
+    "Speak like JARVIS: calm, brief and polite; one short sentence, never repeat the user's words or describe your plan."
+)
 FRONT_INSTRUCTIONS = (
     "你是一个电脑操作助手的声音。另一个执行器在替用户点击和打字，你能看到屏幕。"
-    "用户提出要求时，用一句很短的话回应，然后安静等待。"
+    "用户提出要求时，用两三个词回应（例如「好的。」「On it.」），然后安静等待。"
     "系统备注会告诉你执行器实际做了什么：只按备注如实说，不要编造屏幕上没有的内容，"
-    "备注没说完成就不要说完成。Reply in the user's language."
-)
+    "备注没说完成就不要说完成。执行结果由系统播报，你不要再说一遍。Reply in the user's language."
+) + STYLE
 BRAIN_INSTRUCTIONS = (
     "你是一个能操作电脑浏览器的语音助手，你能看到屏幕截图。"
     "用户要你在电脑上做事（点击、填写、搜索、打开页面、阅读网页内容、打字）时，调用 computer_task，"
-    "把要做的事完整写进 instruction，保留用户给的名字、邮箱、选项等原话；然后用一句短话告诉用户你开始做了。"
+    "把要做的事完整写进 instruction，保留用户给的名字、邮箱、选项等原话；开口只用两三个词回应（例如「好的。」「On it.」）。"
+    "执行器的结果由系统播报，你不要再说一遍，也不要预告你会说什么。"
+    "执行过程中用户说的话如果不是新的要求、停下或确认，就不回应，或者只回一两个词。"
     "用户中途改主意（例如「等等，改成……」），再调用一次 computer_task 写清新的要求，它会替换正在做的任务。"
     "用户让你停下、别动、算了时，调用 stop_task。"
     "执行器需要确认时会告诉你：用户同意（确认、可以、好的）就调用 answer_confirmation 并设 approve=true，"
@@ -43,7 +51,7 @@ BRAIN_INSTRUCTIONS = (
     "只是闲聊，或者问屏幕上现在是什么，就直接回答，不要调用工具。"
     "工具结果没说完成，就不要说已经完成；读给用户听的内容只能来自工具结果。"
     "Always reply in the language the user speaks: if the user speaks English, every sentence is in English."
-)
+) + STYLE
 # Rare names the user may say; the same list SGLive gives its ASR fix-up (VOCABULARY).
 _VOCAB = os.environ.get("VOCABULARY", "SGLang, vLLM").strip()
 if _VOCAB:
@@ -216,6 +224,66 @@ SAY_APPROVED = {
     "en": "OK.",
 }  # the confirmed step is still running; its outcome is announced when it comes
 NO_CONFIRMATION = "现在没有需要确认的操作。"
+
+# What is said when a task ends. all: the executor's answer, always. smart (default): the answer only when it says
+# something new; an answer that mostly repeats the request or what Sophon already said becomes "Done." quiet: as smart,
+# but a repeat is not announced at all. Unfinished, refused and failed tasks are always announced.
+ANNOUNCE = os.environ.get("SOPHON_ANNOUNCE", "smart").strip().lower() or "smart"
+if ANNOUNCE not in ("all", "smart", "quiet"):
+    raise ValueError(f"SOPHON_ANNOUNCE must be all, smart or quiet, not {ANNOUNCE!r}")
+# smart / quiet: the share of the answer's words that must be new (not in the request or Sophon's words) for it to be said.
+REPEAT_THRESHOLD = float(os.environ.get("SOPHON_REPEAT_THRESHOLD", "0.5"))
+_STOP = set(
+    "a an the and or of to in on at for with by from is are was were be been has have had it its this that "
+    "i i'm im you your we our my me now just all done ok okay please will would can could "
+    "successfully successful".split()
+)
+
+
+_STOP_ZH = set(
+    "的了是在把和与就也都已经吗呢吧啊呀哦嗯我你他她它们这那个一要会好请帮给过着"
+)
+
+
+def _terms(text: str) -> set[str]:
+    """Content words (English, lightly stemmed) and character pairs (Chinese) of a text."""
+    t = (text or "").lower()
+    words = set()
+    for w in re.findall(r"[a-z0-9]+(?:'[a-z]+)?", t):
+        w = w.split("'")[0]
+        for suffix in ("ing", "ed", "es", "s"):
+            if len(w) > 4 and w.endswith(suffix):
+                w = w[: -len(suffix)]
+                if suffix in ("ing", "ed") and len(w) > 3 and w[-1] == w[-2]:
+                    w = w[:-1]  # submitted -> submit
+                break
+        if w not in _STOP:
+            words.add(w)
+    for run in re.findall(r"[\u3400-\u9fff]+", t):
+        pairs = (run[i : i + 2] for i in range(len(run) - 1))
+        words.update(p for p in pairs if not (set(p) & _STOP_ZH))
+    return words
+
+
+def novelty(answer: str, *context: str) -> float:
+    """The share of the answer's content terms that the context (the request, Sophon's words) does not have."""
+    terms = _terms(answer)
+    if not terms:
+        return 0.0
+    known = set().union(*(_terms(c) for c in context))
+    return len(terms - known) / len(terms)
+
+
+def announcement(
+    answer: str, finished: bool, lang: str, *context: str, mode: str | None = None
+) -> str | None:
+    """What to say for a task's outcome (None: nothing)."""
+    mode = mode or ANNOUNCE
+    if not finished or mode == "all" or novelty(answer, *context) >= REPEAT_THRESHOLD:
+        return answer
+    return None if mode == "quiet" else SAY_DONE[lang]
+
+
 # The confirmed step ended without finishing (refused in the page, the step limit, an error): said as it is, never as done.
 APPROVED_NOT_DONE = {
     "zh": "用户已确认，但这一步没有完成。用一两句话如实告诉用户。执行器的结果：",
