@@ -100,7 +100,8 @@ class Bar:
         elif kind == "speech_stopped":
             self.is_hearing = False
         elif kind == "task":
-            self.is_looking = event["route"] == "look"
+            # A task Sophon hands over is a screen task too (route "sophon").
+            self.is_looking = event["route"] in ("look", "sophon")
             self.phase, self.status = Phase.WORKING, "Looking at the screen…"
         elif kind == "action" and self.is_looking:
             self.phase = Phase.WORKING
