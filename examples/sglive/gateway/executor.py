@@ -299,7 +299,8 @@ def parse_action(line: str) -> dict:
             "action": {"click": "click", "double": "double_click"}[kind],
             "x": int(x),
             "y": int(y),
-            "element": "".join(name),
+            # A small model sometimes copies the format's placeholder instead of naming the control.
+            "element": "".join(name) if name != ["NAME"] else "",
         }
     elif kind == "open":
         return {"action": "open_app", "name": rest}
@@ -676,6 +677,9 @@ class Executor:
                 "return b?(b.innerText||b.value||b.getAttribute('aria-label')||''):''}",
                 [x, y],
             )
+            if not action.get("element") and label.strip():
+                # The page's own label names the control in the confirmation prompt.
+                action["element"] = " ".join(label.split())[:40]
             return bool(RISKY.search(label))
         elif action["action"] == "enter":
             # Enter in a form field submits the form.
@@ -745,9 +749,15 @@ class Executor:
             # Native dropdown popups are not part of a page screenshot, so the model cannot click an option.
             x, y = self.pixel(action)
             handle = await self.page.evaluate_handle(
-                "([x,y])=>document.elementFromPoint(x,y).closest('select')", [x, y]
+                "([x,y])=>{const e=document.elementFromPoint(x,y);return e&&e.closest('select')}",
+                [x, y],
             )
             select = handle.as_element()
+            if select is None:
+                # The model sees this next turn: a text or time field takes a click and typed text instead.
+                raise PlaywrightError(
+                    "no dropdown at that point; click the field and type into it instead"
+                )
             labels = await select.evaluate("e=>[...e.options].map(o=>o.label)")
             wanted = action["option"].lower()
             match = next((label for label in labels if label.lower() == wanted), None)
@@ -906,7 +916,17 @@ class Executor:
                             )
                             results.append(history[-1])
                             break
-                        if not await self.allowed(action, fence, focus):
+                        try:
+                            allowed = await self.allowed(action, fence, focus)
+                        except PlaywrightError:
+                            # The page navigated under this call (a link the previous call clicked), so the calls
+                            # planned on the old page no longer apply; the next screenshot shows the new page.
+                            history.append(
+                                f"{line}   SKIPPED: the page changed, look again"
+                            )
+                            results.append(history[-1])
+                            break
+                        if not allowed:
                             return None
                         started = time.perf_counter()
                         try:

@@ -9,6 +9,7 @@ import httpx
 from gateway import executor, server
 from gateway.executor import Executor, Tabs
 from gateway.router import route_request
+from playwright.async_api import Error as PlaywrightError
 from pydantic import JsonValue
 
 
@@ -372,3 +373,100 @@ class ToolCallTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "finished")
         page.keyboard.type.assert_awaited_once_with("a\nb")
         page.keyboard.press.assert_awaited_with("ArrowLeft")
+
+    async def test_a_call_after_a_navigation_is_skipped(self) -> None:
+        """A call planned on a page that has since navigated is skipped, not an error that ends the task."""
+        page = AsyncMock()
+        agent = Executor(
+            "https://example.org/v1", "test", Tabs([page]), AsyncMock(), AsyncMock()
+        )
+        agent.may_act.set()
+        first = [
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "type": "function",
+                        "id": "a",
+                        "function": {"name": "type", "arguments": '{"text":"hi"}'},
+                    },
+                    {
+                        "index": 1,
+                        "type": "function",
+                        "id": "b",
+                        "function": {"name": "key", "arguments": '{"key":"Enter"}'},
+                    },
+                ]
+            }
+        ]
+        second = [
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "type": "function",
+                        "id": "c",
+                        "function": {
+                            "name": "answer",
+                            "arguments": '{"content":"finished"}',
+                        },
+                    }
+                ]
+            }
+        ]
+        batches = iter((first, second))
+        seen: list[str] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            seen.append(request.content.decode())
+            stream = "".join(event(delta) for delta in next(batches))
+            return httpx.Response(200, text=stream + "data: [DONE]\n\n")
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        destroyed = PlaywrightError("Execution context was destroyed")
+        with (
+            patch.object(executor, "STYLE", "tools"),
+            patch.object(executor, "DESKTOP", False),
+            patch.object(httpx, "AsyncClient", return_value=client),
+            patch.object(agent, "screenshot", side_effect=[b"first", b"second"]),
+            patch.object(agent, "is_risky", side_effect=[False, destroyed]),
+            patch.object(executor, "looks_same", return_value=False),
+        ):
+            result = await agent.run("Send it")
+        self.assertEqual(result, "finished")
+        page.keyboard.type.assert_awaited_once_with("hi")
+        self.assertNotIn("Enter", str(page.keyboard.press.await_args_list))
+        self.assertIn("SKIPPED: the page changed", seen[1])
+
+    def test_a_placeholder_name_is_no_name(self) -> None:
+        self.assertEqual(executor.parse_action("click 535 953 NAME")["element"], "")
+        self.assertEqual(executor.parse_action("click 535 953 Send")["element"], "Send")
+
+    async def test_a_risky_click_is_named_by_the_page(self) -> None:
+        """The confirmation prompt names the button under the click, not an empty or placeholder name."""
+        page = AsyncMock()
+        page.evaluate.return_value = "  Send \n"
+        agent = Executor(
+            "https://example.org/v1", "test", Tabs([page]), AsyncMock(), AsyncMock()
+        )
+        agent.image_size = (1280, 800)
+        action = executor.parse_action("click 535 953 NAME")
+        with (
+            patch.object(executor, "DESKTOP", False),
+            patch.object(executor, "MACOS", False),
+        ):
+            self.assertTrue(await agent.is_risky(action))
+        self.assertEqual(action["element"], "Send")
+
+    async def test_a_select_without_a_dropdown_is_a_failed_call(self) -> None:
+        """A select aimed at a text field fails like any call the model can correct, instead of ending the task."""
+        page = AsyncMock()
+        handle = AsyncMock()
+        handle.as_element = lambda: None
+        page.evaluate_handle.return_value = handle
+        agent = Executor(
+            "https://example.org/v1", "test", Tabs([page]), AsyncMock(), AsyncMock()
+        )
+        agent.image_size = (1280, 800)
+        with self.assertRaisesRegex(PlaywrightError, "no dropdown"):
+            await agent.execute(executor.parse_action("select 400 500 12:30"))
