@@ -54,8 +54,8 @@ utterances at real-time pace (`tests/make_wavs.py` synthesizes them with a Qwen3
 
 [Sophon-Realtime v2](https://github.com/adventists-ai/sophon-realtime) is a full-duplex speech-in, speech-out model that thinks while it speaks. Point `--front-ws` (or `FRONT_WS`) at its `/v1/realtime` endpoint and pick `--sophon-mode` (or `SOPHON_MODE`):
 
-* `front`: the gateway keeps its ASR, router and executor; Sophon is the voice. It sees a screen frame every few seconds and is told what the executor did (`session.note`), so what it says matches what was done.
-* `brain`: no ASR and no router. Sophon hears the user and decides by calling three tools: `computer_task(instruction)` (a new call replaces the running task), `stop_task()` and `answer_confirmation(approve)`. The task is handed off at once, so Sophon keeps listening for "stop", "confirm" or a change of plan while the executor works; words spoken during a task pause the executor until Sophon decides (`--sophon-decide-s`, 4 s). The outcome and the confirmation question are spoken verbatim (`session.say`), in the language of the request.
+* `front`: the gateway keeps its ASR, router and executor; Sophon is the voice. It sees a screen frame every few seconds and is told what the executor did (`sglang.note`), so what it says matches what was done.
+* `brain`: no ASR and no router. Sophon hears the user and decides by calling three tools: `computer_task(instruction)` (a new call replaces the running task), `stop_task()` and `answer_confirmation(approve)`. The task is handed off at once, so Sophon keeps listening for "stop", "confirm" or a change of plan while the executor works; words spoken during a task pause the executor until Sophon decides (`--sophon-decide-s`, 4 s). The outcome and the confirmation question are spoken verbatim (`sglang.say`), in the language of the request.
 
 ```bash
 SOPHON_API_KEY=<key if required> python -m gateway --sophon-mode brain \

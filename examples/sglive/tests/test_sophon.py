@@ -86,19 +86,34 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
         self.gateway.front = front
 
     def results(self) -> dict[str, dict]:
-        return {e["call_id"]: e for e in self.sent if e["type"] == "tool_result"}
+        """Each call's answer (function_call_output items): output, and the say / speak that go with it."""
+        results = {}
+        for event in self.sent:
+            if event["type"] == "conversation.item.create":
+                item = event["item"]
+                spoken = item.get("sglang") or {}
+                results[item["call_id"]] = {
+                    "output": item["output"],
+                    "say": spoken.get("say"),
+                    "speak": spoken.get("speak", True),
+                }
+        return results
 
     def says(self) -> list[str]:
-        return [e["text"] for e in self.sent if e["type"] == "session.say"]
+        return [e["text"] for e in self.sent if e["type"] == "sglang.say"]
 
     async def call(self, call_id: str, name: str, arguments: dict) -> asyncio.Task:
         task = asyncio.create_task(
             self.gateway.on_sophon_call(
                 {
-                    "type": "tool_call",
+                    "type": "response.function_call_arguments.done",
                     "call_id": call_id,
                     "name": name,
-                    "arguments": arguments,
+                    "arguments": (
+                        arguments
+                        if isinstance(arguments, str)
+                        else json.dumps(arguments, ensure_ascii=False)
+                    ),
                 }
             )
         )
@@ -214,7 +229,7 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
                 "action": {"action": "select", "option": "Large"},
             }
         )
-        notes = [e["text"] for e in self.sent if e["type"] == "session.note"]
+        notes = [e["text"] for e in self.sent if e["type"] == "sglang.note"]
         self.assertEqual(notes, ["执行器想选择「Large」，但没有成功"])
 
     async def test_front_mode_prompt_in_the_request_language(self) -> None:
@@ -251,9 +266,8 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(
             result["speak"], False
         )  # nothing more is said for the hand-off itself
-        self.assertTrue(result["final"])
         self.assertEqual(self.says()[-1], "名字已经填好了。")
-        notes = [e["text"] for e in self.sent if e["type"] == "session.note"]
+        notes = [e["text"] for e in self.sent if e["type"] == "sglang.note"]
         self.assertTrue(any("Ada Lovelace" in n for n in notes), notes)
 
     async def test_arguments_as_json_string(self) -> None:
@@ -293,8 +307,7 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(
                 any(
-                    e["type"] == "session.say" and "确认" in e["text"]
-                    for e in self.sent
+                    e["type"] == "sglang.say" and "确认" in e["text"] for e in self.sent
                 )
             )
             self.assertIn(
@@ -339,7 +352,7 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(
             any(
-                e["type"] == "session.say"
+                e["type"] == "sglang.say"
                 and e["text"] == 'Click "Submit" now? Please confirm or cancel.'
                 for e in self.sent
             ),
@@ -410,7 +423,7 @@ class VoiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.gateway.voice, "v_chinese_mandarin__gentleman")
         front.close.assert_awaited_once()
         self.assertEqual(
-            sophon.session_update(self.gateway.voice)["session"]["voice"],
+            sophon.session_update(self.gateway.voice)["session"]["sglang"]["voice"],
             "v_chinese_mandarin__gentleman",
         )
 
@@ -487,12 +500,31 @@ class SophonEventsTest(unittest.TestCase):
         )
         self.assertEqual(sophon.parse_voices("v_a=A", "")[0], ("", "Default"))
         self.assertIn(("", "Default"), sophon.parse_voices(sophon.DEFAULT_VOICES))
-        self.assertNotIn("voice", sophon.session_update("")["session"])
+        self.assertNotIn("voice", sophon.session_update("")["session"]["sglang"])
 
-    def test_image_is_a_data_url(self) -> None:
-        event = sophon.image("AAAA")
-        self.assertEqual(event["type"], "input_image_buffer.append")
-        self.assertTrue(event["image"].startswith("data:image/jpeg;base64,"))
+    def test_events_are_those_of_sglang_omni(self) -> None:
+        event = sophon.image("AAAA", 1500.0)
+        self.assertEqual(event["type"], "sglang.input_image.append")
+        self.assertEqual((event["image"], event["sglang"]), ("AAAA", {"t_ms": 1500.0}))
+        self.assertEqual(sophon.say("Done.")["type"], "sglang.say")
+        self.assertEqual(sophon.note("clicked")["type"], "sglang.note")
+        update = sophon.session_update("v_a")["session"]
+        self.assertEqual(update["type"], "realtime")
+        self.assertEqual(update["sglang"]["voice"], "v_a")
+        plain = sophon.tool_result("c1", "ok")
+        self.assertEqual(
+            plain,
+            {
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "function_call_output",
+                    "call_id": "c1",
+                    "output": "ok",
+                },
+            },
+        )
+        silent = sophon.tool_result("c2", "handed off", speak=False)["item"]
+        self.assertEqual(silent["sglang"], {"say": None, "speak": False})
 
 
 if __name__ == "__main__":

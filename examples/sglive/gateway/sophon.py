@@ -1,13 +1,15 @@
 """Sophon-Realtime v2 on SGLive: as the voice (SOPHON_MODE=front) or as the voice and the brain (SOPHON_MODE=brain).
 
 front  The gateway keeps its ASR, router and executor. Sophon is the voice: it hears the user, sees a screen frame every
-       few seconds, and is told what the executor did (session.note) so that what it says matches what is done.
+       few seconds, and is told what the executor did (sglang.note) so that what it says matches what is done.
 brain  No ASR and no router. Sophon hears the user and decides by calling tools (computer_task, stop_task,
        answer_confirmation); the gateway runs the executor and returns its outcome as the tool result.
 
-Protocol: sophon-realtime v2/engine/gateway.py, a subset of OpenAI Realtime plus tool_call / tool_result, session.say,
-session.note and input_image_buffer.append. Point FRONT_WS at a Sophon /v1/realtime (self-hosted, or
-wss://api.adventists.cn/sophon/v1/realtime?model=sophon-realtime-v2 with SOPHON_API_KEY).
+Protocol: SGLang-Omni /v1/realtime. Calls come as response.function_call_arguments.done and are answered with a
+function_call_output item; sglang.say speaks a text verbatim, sglang.note tells the model without being spoken, and
+sglang.input_image.append shows it the screen. Point FRONT_WS at an sgl-omni server running Sophon-Realtime v2
+(docs/cookbook/sophon_realtime_v2.md), or at the hosted wss://api.adventists.cn/sophon/v1/realtime?model=sophon-realtime-v2
+with SOPHON_API_KEY, which takes the same events.
 """
 
 from __future__ import annotations
@@ -125,55 +127,68 @@ def headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
 
 
+# Tools whose result is the answer: their tool_result say is spoken at once, without a second thinking pass.
+DIRECT_TOOLS = ["stop_task", "answer_confirmation"]
+
+
 def session_update(voice: str = VOICE) -> dict:
+    extension: dict = {}
     session: dict = {
-        "instructions": BRAIN_INSTRUCTIONS if MODE == "brain" else FRONT_INSTRUCTIONS
+        "type": "realtime",
+        "instructions": BRAIN_INSTRUCTIONS if MODE == "brain" else FRONT_INSTRUCTIONS,
+        "sglang": extension,
     }
     if MODE == "brain":
         session["tools"] = TOOLS
+        extension["engine"] = {"direct_tools": DIRECT_TOOLS}
     if voice:
-        session["voice"] = voice
+        extension["voice"] = voice
     return {"type": "session.update", "event_id": "gw-cfg", "session": session}
 
 
-def image(jpeg_b64: str) -> dict:
+def image(jpeg_b64: str, t_ms: float) -> dict:
+    """The screen, at t_ms on the microphone's timeline."""
     return {
-        "type": "input_image_buffer.append",
-        "image": "data:image/jpeg;base64," + jpeg_b64,
+        "type": "sglang.input_image.append",
+        "image": jpeg_b64,
+        "sglang": {"t_ms": t_ms},
     }
 
 
 def note(text: str) -> dict:
-    return {"type": "session.note", "text": text[:600]}
+    return {"type": "sglang.note", "text": text[:600]}
 
 
 def say(text: str) -> dict:
-    return {"type": "session.say", "text": text[:2000]}
+    return {"type": "sglang.say", "text": text[:2000]}
+
+
+def call_of(event: dict) -> dict | None:
+    """The call in a server event: response.function_call_arguments.done."""
+    if event.get("type") == "response.function_call_arguments.done":
+        return event
+    return None
 
 
 def tool_result(
     call_id: str,
     output: str,
-    final: bool = True,
     say: str | None = None,
     speak: bool = True,
 ) -> dict:
-    """say: words to speak verbatim as the call's answer. The engine uses them for the tools in its DIRECT_TOOLS
-    (run it with DIRECT_TOOLS=answer_confirmation,stop_task), so the answer to "confirm", "cancel" or "stop" is spoken at
-    once instead of after a second thinking pass; for other tools Sophon answers from output as usual.
-    speak=False: nothing more is said for this call (Sophon has already answered it while the call was being made).
+    """say: words to speak verbatim as the call's answer, for the tools in DIRECT_TOOLS, so the answer to "confirm",
+    "cancel" or "stop" is spoken at once instead of after a second thinking pass; for other tools Sophon answers from
+    output as usual. speak=False: nothing more is said for this call (Sophon has already answered it while the call was
+    being made).
     """
-    event = {
-        "type": "tool_result",
+    item: dict = {
+        "type": "function_call_output",
         "call_id": call_id,
         "output": output[:4000],
-        "final": final,
     }
-    if say:
-        event["say"] = say[:2000]
-    if not speak:
-        event["speak"] = False
-    return event
+    if say or not speak:
+        item["sglang"] = {"say": say[:2000] if say else None, "speak": speak}
+    return {"type": "conversation.item.create", "item": item}
 
 
 def lang_of(text: str) -> str:
@@ -220,7 +235,7 @@ def describe(action: dict, done: bool = True, lang: str = "zh") -> str:
 
 
 def confirm_prompt(action: dict, lang: str) -> str:
-    """Spoken (session.say) when the executor stops before a send, submit, delete or payment."""
+    """Spoken (sglang.say) when the executor stops before a send, submit, delete or payment."""
     if lang == "en":
         what = describe(action, done=False, lang="en")
         return f"{what[:1].upper()}{what[1:]} now? Please confirm or cancel."
@@ -235,7 +250,7 @@ APPROVED_DONE = {
 }
 # Tool results for answer_confirmation, in the task's language. APPROVED is used when the confirmed step is still
 # running after CONFIRM_WAIT_S: it says so, because Sophon otherwise announced "Done! The form has been submitted"
-# before anything was clicked; the outcome is then spoken (session.say) when it comes.
+# before anything was clicked; the outcome is then spoken (sglang.say) when it comes.
 APPROVED = {
     "zh": "用户已确认。执行器正在做这一步，还没有完成，结果马上由系统播报。现在不要说话。",
     "en": "The user confirmed. The executor is doing this step now and has not finished; the system will announce the result in a moment. Do not say anything now.",

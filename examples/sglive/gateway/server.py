@@ -717,7 +717,7 @@ class Gateway:
                             # The voice was interrupted (the user spoke over it). Its audio arrives faster than real time, so
                             # seconds of it can still be queued in the browser: drop them, as Realtime clients do.
                             await self.broadcast({"type": "front_audio_clear"})
-                        elif kind == "tool_call":
+                        elif sophon.call_of(event) is not None:
                             asyncio.create_task(self.on_sophon_call(event))
                         elif kind == "response.output_audio_transcript.delta" or (
                             sophon.MODE and kind == "response.output_text.delta"
@@ -827,7 +827,7 @@ class Gateway:
 
     async def sophon_task(self, call_id: str, instruction: str) -> None:
         """The call is answered at once (handed off), so Sophon stays free to hear "确认", "停" or a change of plan;
-        the outcome is spoken with session.say when the executor finishes."""
+        the outcome is spoken with sglang.say when the executor finishes."""
         if not instruction:
             await self.front_send(sophon.tool_result(call_id, "没有收到要做的事。"))
             return
@@ -939,7 +939,7 @@ class Gateway:
             if self.front and time.monotonic() - last_front >= FRONT_FRAME_PERIOD_S:
                 last_front = time.monotonic()
                 await self.front_send(
-                    sophon.image(encoded)
+                    sophon.image(encoded, self.mic_ms)
                     if sophon.MODE
                     else {
                         "type": "sglang.input_image.append",
