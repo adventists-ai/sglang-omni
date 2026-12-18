@@ -535,7 +535,8 @@ class Gateway:
                 }
             )
             self.front_seq += 1
-        self.mic_ms += seconds * 1000
+            # The voice session's audio timeline: a frame is placed on it by the audio sent so far.
+            self.mic_ms += seconds * 1000
         samples = array("h", pcm)
         rms = (sum(sample * sample for sample in samples) / max(1, len(samples))) ** 0.5
         if rms >= VAD_RMS:

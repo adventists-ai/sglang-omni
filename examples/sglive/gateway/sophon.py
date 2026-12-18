@@ -136,6 +136,11 @@ def session_update(voice: str = VOICE) -> dict:
     session: dict = {
         "type": "realtime",
         "instructions": BRAIN_INSTRUCTIONS if MODE == "brain" else FRONT_INSTRUCTIONS,
+        # The gateway sends the microphone as 16 kHz PCM16 and plays 24 kHz PCM16.
+        "audio": {
+            "input": {"format": {"type": "audio/pcm", "rate": 16000}},
+            "output": {"format": {"type": "audio/pcm", "rate": 24000}},
+        },
         "sglang": extension,
     }
     if MODE == "brain":
