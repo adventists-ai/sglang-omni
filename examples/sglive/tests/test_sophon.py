@@ -400,6 +400,32 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
             running.cancel()
 
 
+class VoiceTest(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = SophonBrainTest.asyncSetUp
+    call = SophonBrainTest.call
+
+    async def test_a_new_voice_starts_a_new_voice_session(self) -> None:
+        front = self.gateway.front
+        await self.gateway.set_voice("v_chinese_mandarin__gentleman")
+        self.assertEqual(self.gateway.voice, "v_chinese_mandarin__gentleman")
+        front.close.assert_awaited_once()
+        self.assertEqual(
+            sophon.session_update(self.gateway.voice)["session"]["voice"],
+            "v_chinese_mandarin__gentleman",
+        )
+
+    async def test_an_unknown_voice_or_a_running_task_keeps_the_voice(self) -> None:
+        front = self.gateway.front
+        await self.gateway.set_voice("v_somebody_else")
+        self.assertEqual(self.gateway.voice, sophon.VOICE)
+        FakeExecutor.block = True
+        await self.call("c1", "computer_task", {"instruction": "open the page"})
+        await self.gateway.set_voice("v_chinese_mandarin__gentleman")
+        self.assertEqual(self.gateway.voice, sophon.VOICE)
+        front.close.assert_not_awaited()
+        await self.gateway.stop("button")
+
+
 class AnnouncementTest(unittest.TestCase):
     def test_a_repeat_becomes_done(self) -> None:
         request = "Fill in the form: the name is Ada Lovelace, then submit it."
@@ -453,6 +479,15 @@ class SophonEventsTest(unittest.TestCase):
         )
         with patch.object(sophon, "MODE", "front"):
             self.assertNotIn("tools", sophon.session_update()["session"])
+
+    def test_voice_list(self) -> None:
+        voices = sophon.parse_voices("=Default, v_a=A ,v_b,v_a=again,", "v_c")
+        self.assertEqual(
+            voices, [("v_c", "v_c"), ("", "Default"), ("v_a", "A"), ("v_b", "v_b")]
+        )
+        self.assertEqual(sophon.parse_voices("v_a=A", "")[0], ("", "Default"))
+        self.assertIn(("", "Default"), sophon.parse_voices(sophon.DEFAULT_VOICES))
+        self.assertNotIn("voice", sophon.session_update("")["session"])
 
     def test_image_is_a_data_url(self) -> None:
         event = sophon.image("AAAA")

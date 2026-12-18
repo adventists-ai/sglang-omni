@@ -25,6 +25,12 @@ OPTIONS = [
     ),
     ("--sophon-voice", "SOPHON_VOICE", "voice name sent in session.update"),
     (
+        "--sophon-voices",
+        "SOPHON_VOICES",
+        "voices the page offers, as name=label items separated by commas (default: the most used "
+        "built-in voices of the hosted Sophon)",
+    ),
+    (
         "--sophon-announce",
         "SOPHON_ANNOUNCE",
         "what is said when a task ends: all (the executor's answer), smart (the answer only when it adds "

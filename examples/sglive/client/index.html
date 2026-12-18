@@ -25,6 +25,7 @@
 <div id="side">
   <button id="stop">■ 急停 STOP (Esc)</button>
   <div><button id="mic">🎤 开始对话</button> <span id="status">未连接</span></div>
+  <label id="voicebox" hidden>音色 Voice <select id="voice"></select></label>
   <form id="textform"><input id="text" placeholder="或者输入文字指令后回车"></form>
   <div id="confirm"><div id="confirmText"></div><button id="yes">确认</button> <button id="no">取消</button></div>
   <div class="box"><b>任务</b> <span id="task">—</span></div>
@@ -119,12 +120,19 @@ ws.onmessage = (message) => {
   if (e.type === "done") { $("task").textContent = "— (完成)"; log("done: " + e.answer); if (e.answer) caption(e.answer, "front"); }
   if (e.type === "error") log(e.message, "err");
   if (e.type === "front_ready") $("status").textContent = "前台模型就绪";
+  if (e.type === "voices") {
+    $("voice").innerHTML = "";
+    e.voices.forEach((v) => $("voice").add(new Option(v.label, v.name)));
+    $("voicebox").hidden = false;
+  }
+  if (e.type === "voices" || e.type === "voice") $("voice").value = e.current;
 };
 
 $("stop").onclick = stopAll;
 addEventListener("keydown", (e) => { if (e.key === "Escape") stopAll(); });
 $("yes").onclick = () => { ws.send(JSON.stringify({ type: "confirm", id: confirmationId, ok: true })); $("confirm").style.display = "none"; };
 $("no").onclick = () => { ws.send(JSON.stringify({ type: "confirm", id: confirmationId, ok: false })); $("confirm").style.display = "none"; };
+$("voice").onchange = () => ws.send(JSON.stringify({ type: "voice", voice: $("voice").value }));
 $("textform").onsubmit = (e) => { e.preventDefault(); ws.send(JSON.stringify({ type: "text", text: $("text").value })); $("text").value = ""; };
 
 $("mic").onclick = async () => {

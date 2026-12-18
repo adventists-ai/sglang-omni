@@ -101,6 +101,7 @@ class Gateway:
         self.pending_confirm: asyncio.Future | None = None
         self.front = None
         self.front_task = None
+        self.voice = sophon.VOICE  # the voice the page chose (Sophon modes)
         self.front_seq = 0
         self.mic_ms = 0.0
         # Sophon (gateway/sophon.py): end of the last utterance, the executor's last answer, progress-note pacing.
@@ -634,6 +635,25 @@ class Gateway:
                 self.release()
         self.heard_offline = False
 
+    async def set_voice(self, voice: str) -> None:
+        """The page picked another voice: the voice session starts again with it."""
+        if not sophon.MODE or voice == self.voice:
+            return
+        if voice not in (name for name, _ in sophon.VOICES):
+            await self.broadcast(
+                {"type": "error", "message": f"unknown voice {voice!r}"}
+            )
+        elif self.task and not self.task.done():
+            # A new voice session would not know the running task's call.
+            await self.broadcast(
+                {"type": "error", "message": "the voice changes once the task ends"}
+            )
+        else:
+            self.voice = voice
+            if self.front:
+                await self.front.close()  # front_loop connects again with the new voice
+        await self.broadcast({"type": "voice", "current": self.voice})
+
     async def close_front(self) -> None:
         if self.front_task:
             self.front_task.cancel()
@@ -656,7 +676,7 @@ class Gateway:
                     await front.send(
                         json.dumps(
                             (
-                                sophon.session_update()
+                                sophon.session_update(self.voice)
                                 if sophon.MODE
                                 else {
                                     "type": "session.update",
@@ -1026,6 +1046,16 @@ async def client_socket(socket: WebSocket) -> None:
     try:
         await socket.accept()
         gateway.clients.add(socket)
+        if sophon.MODE:
+            await socket.send_json(
+                {
+                    "type": "voices",
+                    "voices": [
+                        {"name": name, "label": label} for name, label in sophon.VOICES
+                    ],
+                    "current": gateway.voice,
+                }
+            )
         if FRONT_WS and gateway.front_task is None:
             gateway.front_task = asyncio.create_task(gateway.front_loop())
         while True:
@@ -1048,6 +1078,8 @@ async def client_socket(socket: WebSocket) -> None:
                     gateway.pending_confirm.set_result(event.get("ok") is True)
                 elif event["type"] == "text":
                     gateway.start_text(event["text"], received)
+                elif event["type"] == "voice":
+                    await gateway.set_voice(str(event.get("voice", "")))
                 elif event["type"] == "goto" and not DESKTOP:
                     await gateway.tabs.page.goto(event["url"])
     except WebSocketDisconnect:

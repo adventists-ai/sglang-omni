@@ -21,6 +21,33 @@ if MODE not in ("", "front", "brain"):
     raise ValueError(f"SOPHON_MODE must be front or brain, not {MODE!r}")
 API_KEY = os.environ.get("SOPHON_API_KEY", "").strip()
 VOICE = os.environ.get("SOPHON_VOICE", "").strip()
+# Voices the page offers, as "name=label" items separated by commas; an empty name is the server's own default voice.
+# The default list is the most used built-in voices of the hosted Sophon; a server that lacks a name uses its default.
+DEFAULT_VOICES = (
+    "=Default,v_jiuxiaoyue=Jiuxiaoyue,v_chinese_mandarin__gentle_senior=温柔学姐,"
+    "v_chinese_mandarin__gentleman=温润男声,v_chinese_mandarin__crisp_girl=清脆少女,"
+    "v_chinese_mandarin__warm_girl=温暖少女,v_chinese_mandarin__mature_woman=傲娇御姐,"
+    "v_funingna_s46b=Funingna,v_chinese_mandarin__straightforward_boy=率真弟弟,"
+    "v_chinese_mandarin__sincere_adult=真诚青年,v_cantonese_playfulman=活泼男声（粤语）"
+)
+
+
+def parse_voices(text: str, current: str = "") -> list[tuple[str, str]]:
+    """(name, label) pairs from "name=label,..."; the current voice is always one of them."""
+    voices: list[tuple[str, str]] = []
+    for item in text.split(","):
+        if not item.strip():
+            continue
+        name, _, label = item.partition("=")
+        name = name.strip()
+        if name not in (known for known, _ in voices):
+            voices.append((name, label.strip() or name or "Default"))
+    if current not in (name for name, _ in voices):
+        voices.insert(0, (current, current or "Default"))
+    return voices
+
+
+VOICES = parse_voices(os.environ.get("SOPHON_VOICES", DEFAULT_VOICES), VOICE)
 # A progress note at most this often while the executor acts, so Sophon can say where the task is.
 NOTE_PERIOD_S = float(os.environ.get("SOPHON_NOTE_PERIOD_S", "2"))
 # brain: after the user speaks during a task, the executor stays paused until Sophon decides (a tool call) or this many seconds pass.
@@ -98,14 +125,14 @@ def headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
 
 
-def session_update() -> dict:
+def session_update(voice: str = VOICE) -> dict:
     session: dict = {
         "instructions": BRAIN_INSTRUCTIONS if MODE == "brain" else FRONT_INSTRUCTIONS
     }
     if MODE == "brain":
         session["tools"] = TOOLS
-    if VOICE:
-        session["voice"] = VOICE
+    if voice:
+        session["voice"] = voice
     return {"type": "session.update", "event_id": "gw-cfg", "session": session}
 
 
