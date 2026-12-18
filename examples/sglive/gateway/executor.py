@@ -859,109 +859,118 @@ class Executor:
                     self.table = await self.page.elements()
                 started = time.perf_counter()
                 calls, results = [], []
-                async with aclosing(
-                    self.ask_model(client, task, history, outcome, shot)
-                ) as stream:
-                    async for action, call in stream:
-                        model_ms = (time.perf_counter() - started) * 1000
-                        line = (
-                            " ".join(str(value) for value in action.values())
-                            if STYLE == "tools"
-                            else call
-                        )
-                        calls.append(call)
-                        entry = None
-                        if "id" in action:
-                            if not 1 <= action["id"] <= len(self.table):
+                try:
+                    async with aclosing(
+                        self.ask_model(client, task, history, outcome, shot)
+                    ) as stream:
+                        async for action, call in stream:
+                            model_ms = (time.perf_counter() - started) * 1000
+                            line = (
+                                " ".join(str(value) for value in action.values())
+                                if STYLE == "tools"
+                                else call
+                            )
+                            calls.append(call)
+                            entry = None
+                            if "id" in action:
+                                if not 1 <= action["id"] <= len(self.table):
+                                    history.append(
+                                        f"{line}   FAILED: there is no control #{action['id']}"
+                                    )
+                                    results.append(history[-1])
+                                    break
+                                # The control's own name and centre replace anything the model would have guessed.
+                                entry = self.table[action.pop("id") - 1]
+                                left, top, right, bottom = entry["rect"]
+                                width, height = (
+                                    fence.size if MACOS else self.page.mouse.size
+                                )
+                                # Note (Jiaxin Deng): the history names the control. A bare "#3" means another control once the
+                                # window changes, and the model then clicked "Add New Tab" a second time.
+                                line = f'{entry["role"]} "{entry["name"]}" ({action["action"]})'
+                                action.update(
+                                    element=entry["name"],
+                                    x=round((left + right) / 2 / width * 1000),
+                                    y=round((top + bottom) / 2 / height * 1000),
+                                )
+                            if (
+                                step == 0
+                                and len(calls) == 1
+                                and action["action"] == "ignore"
+                            ):
+                                return IGNORED
+                            if action["action"] == "done" and results:
+                                # Note (Jiaxin Deng): a done right after this turn's actions guesses at an unseen screen, so it looks
+                                # again first; without this history line the model restarted the request.
                                 history.append(
-                                    f"{line}   FAILED: there is no control #{action['id']}"
+                                    "done   NOT CONFIRMED YET: if this screenshot shows the request finished, write done again"
+                                )
+                                break
+                            if action["action"] in ("done", "ignore"):
+                                await self.emit(
+                                    {"type": "done", "answer": action.get("answer", "")}
+                                )
+                                return action.get("answer")
+                            if DESKTOP and self.page.foreground() != fence:
+                                history.append(
+                                    f"{line}   SKIPPED: the active window changed, look again"
                                 )
                                 results.append(history[-1])
                                 break
-                            # The control's own name and centre replace anything the model would have guessed.
-                            entry = self.table[action.pop("id") - 1]
-                            left, top, right, bottom = entry["rect"]
-                            width, height = (
-                                fence.size if MACOS else self.page.mouse.size
-                            )
-                            # Note (Jiaxin Deng): the history names the control. A bare "#3" means another control once the
-                            # window changes, and the model then clicked "Add New Tab" a second time.
-                            line = f'{entry["role"]} "{entry["name"]}" ({action["action"]})'
-                            action.update(
-                                element=entry["name"],
-                                x=round((left + right) / 2 / width * 1000),
-                                y=round((top + bottom) / 2 / height * 1000),
-                            )
-                        if (
-                            step == 0
-                            and len(calls) == 1
-                            and action["action"] == "ignore"
-                        ):
-                            return IGNORED
-                        if action["action"] == "done" and results:
-                            # Note (Jiaxin Deng): a done right after this turn's actions guesses at an unseen screen, so it looks
-                            # again first; without this history line the model restarted the request.
-                            history.append(
-                                "done   NOT CONFIRMED YET: if this screenshot shows the request finished, write done again"
-                            )
-                            break
-                        if action["action"] in ("done", "ignore"):
+                            try:
+                                allowed = await self.allowed(action, fence, focus)
+                            except PlaywrightError:
+                                # The page navigated under this call (a link the previous call clicked), so the calls
+                                # planned on the old page no longer apply; the next screenshot shows the new page.
+                                history.append(
+                                    f"{line}   SKIPPED: the page changed, look again"
+                                )
+                                results.append(history[-1])
+                                break
+                            if not allowed:
+                                return None
+                            started = time.perf_counter()
+                            try:
+                                clicked = action["action"] in ("click", "double_click")
+                                if MACOS and action["action"] != "wait":
+                                    await self.page.act(fence, action, entry)
+                                    if clicked:
+                                        await asyncio.sleep(0.08)
+                                        focus = self.page.focus(fence)
+                                else:
+                                    await self.execute(action)
+                                history.append(line)
+                                results.append(f"{line}   ok")
+                            except PlaywrightError as exc:
+                                # The model sees its failed action next turn and can correct it (for example a misheard option name).
+                                history.append(
+                                    f"{line}   FAILED: {str(exc).splitlines()[0][:200]}"
+                                )
+                                results.append(history[-1])
+                            exec_ms = (time.perf_counter() - started) * 1000
+                            metric = StepMetric(step, model_ms, exec_ms, None, action)
+                            self.metrics.append(metric)
                             await self.emit(
-                                {"type": "done", "answer": action.get("answer", "")}
+                                {
+                                    "type": "action",
+                                    "t": time.time(),
+                                    "px": self.pixel(action) if "x" in action else None,
+                                    "failed": "FAILED" in history[-1],
+                                    **metric.__dict__,
+                                }
                             )
-                            return action.get("answer")
-                        if DESKTOP and self.page.foreground() != fence:
-                            history.append(
-                                f"{line}   SKIPPED: the active window changed, look again"
-                            )
-                            results.append(history[-1])
-                            break
-                        try:
-                            allowed = await self.allowed(action, fence, focus)
-                        except PlaywrightError:
-                            # The page navigated under this call (a link the previous call clicked), so the calls
-                            # planned on the old page no longer apply; the next screenshot shows the new page.
-                            history.append(
-                                f"{line}   SKIPPED: the page changed, look again"
-                            )
-                            results.append(history[-1])
-                            break
-                        if not allowed:
-                            return None
-                        started = time.perf_counter()
-                        try:
-                            clicked = action["action"] in ("click", "double_click")
-                            if MACOS and action["action"] != "wait":
-                                await self.page.act(fence, action, entry)
-                                if clicked:
-                                    await asyncio.sleep(0.08)
-                                    focus = self.page.focus(fence)
-                            else:
-                                await self.execute(action)
-                            history.append(line)
-                            results.append(f"{line}   ok")
-                        except PlaywrightError as exc:
-                            # The model sees its failed action next turn and can correct it (for example a misheard option name).
-                            history.append(
-                                f"{line}   FAILED: {str(exc).splitlines()[0][:200]}"
-                            )
-                            results.append(history[-1])
-                        exec_ms = (time.perf_counter() - started) * 1000
-                        metric = StepMetric(step, model_ms, exec_ms, None, action)
-                        self.metrics.append(metric)
-                        await self.emit(
-                            {
-                                "type": "action",
-                                "t": time.time(),
-                                "px": self.pixel(action) if "x" in action else None,
-                                "failed": "FAILED" in history[-1],
-                                **metric.__dict__,
-                            }
-                        )
-                        started = time.perf_counter()
-                        # A failed call ends the step too: the calls after it were planned on its success.
-                        if action["action"] in ENDS_STEP or "FAILED" in history[-1]:
-                            break
+                            started = time.perf_counter()
+                            # A failed call ends the step too: the calls after it were planned on its success.
+                            if action["action"] in ENDS_STEP or "FAILED" in history[-1]:
+                                break
+                except ValueError as exc:
+                    # A line the parser cannot read (for example "click X Y" with the placeholders left in) used to end
+                    # the task; the model now sees it next turn and writes it again.
+                    history.append(
+                        f"UNREADABLE LINE ({str(exc)[:100]}): write real numbers and names"
+                    )
+                    results.append(history[-1])
+                    calls.append(history[-1])
                 if DUMP_DIR:
                     with open(Path(DUMP_DIR, "log.txt"), "a", encoding="utf-8") as log:
                         log.write(

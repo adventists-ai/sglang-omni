@@ -470,3 +470,31 @@ class ToolCallTest(unittest.IsolatedAsyncioTestCase):
         agent.image_size = (1280, 800)
         with self.assertRaisesRegex(PlaywrightError, "no dropdown"):
             await agent.execute(executor.parse_action("select 400 500 12:30"))
+
+    async def test_an_unreadable_line_is_shown_to_the_model(self) -> None:
+        """A line such as "click X Y Send" used to end the task with a ValueError; the model now gets another turn."""
+        page = AsyncMock()
+        agent = Executor(
+            "https://example.org/v1", "test", Tabs([page]), AsyncMock(), AsyncMock()
+        )
+        agent.may_act.set()
+        replies = iter(("click X Y Send\n", "done finished\n"))
+        seen: list[str] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            seen.append(request.content.decode())
+            return httpx.Response(
+                200, text=event({"content": next(replies)}) + "data: [DONE]\n\n"
+            )
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        with (
+            patch.object(executor, "STYLE", "line"),
+            patch.object(executor, "DESKTOP", False),
+            patch.object(httpx, "AsyncClient", return_value=client),
+            patch.object(agent, "screenshot", side_effect=[b"first", b"second"]),
+            patch.object(executor, "looks_same", return_value=False),
+        ):
+            result = await agent.run("Send it")
+        self.assertEqual(result, "finished")
+        self.assertIn("UNREADABLE LINE", seen[1])
