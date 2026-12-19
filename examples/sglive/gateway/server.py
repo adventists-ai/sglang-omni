@@ -109,6 +109,7 @@ class Gateway:
         self.front = None
         self.front_task = None
         self.voice = sophon.VOICE  # the voice the page chose (Sophon modes)
+        self.notes = sophon.Notes()  # what the executor did, told to the voice session
         self.front_seq = 0
         self.mic_ms = 0.0
         # Sophon (gateway/sophon.py): end of the last utterance, the executor's last answer, progress-note pacing.
@@ -225,7 +226,7 @@ class Gateway:
             if event["type"] == "action" and self.note_throttle.ready():
                 # A failed call is reported as tried, not as done.
                 await self.front_send(
-                    sophon.note(
+                    self.notes.add(
                         f"执行器想{sophon.describe(event['action'], done=False)}，但没有成功"
                         if event.get("failed")
                         else "执行器刚刚" + sophon.describe(event["action"])
@@ -684,6 +685,7 @@ class Gateway:
                 async with websockets.connect(
                     FRONT_WS, max_size=None, additional_headers=sophon.headers()
                 ) as front:
+                    self.notes = sophon.Notes()
                     await front.send(
                         json.dumps(
                             (
@@ -704,7 +706,8 @@ class Gateway:
                     async for raw in front:
                         event = json.loads(raw)
                         kind = event.get("type", "")
-                        if kind == "session.updated":
+                        if kind == "session.updated" and self.front is not front:
+                            # Only the first: a note updates the session's instructions too.
                             await self.front_ready(front)
                         elif kind == "response.output_audio.delta":
                             await self.broadcast(
@@ -768,14 +771,10 @@ class Gateway:
             return
         if name == "stop_task":
             await self.stop("voice", self.last_speech_end)
-            output, say, speak = (
-                "已经停下了。",
-                sophon.SAY_STOPPED[self.task_lang],
-                True,
-            )
+            output, say = "已经停下了。", sophon.SAY_STOPPED[self.task_lang]
         elif name == "answer_confirmation":
             approve = bool(args.get("approve"))
-            say, speak = None, True
+            say = None
             if self.pending_confirm and not self.pending_confirm.done():
                 self.pending_confirm.set_result(approve)
                 self.task_refused = not approve
@@ -784,11 +783,7 @@ class Gateway:
                 ]
                 # "cancel": Sophon already answers it while it makes the call ("Understood, I won't submit it"), so the
                 # result adds nothing spoken (otherwise the user hears "Understood…" and then "OK, I won't do that").
-                say, speak = (
-                    (sophon.SAY_APPROVED[self.task_lang], True)
-                    if approve
-                    else (None, False)
-                )
+                say = sophon.SAY_APPROVED[self.task_lang] if approve else None
                 if approve and self.task and not self.task.done():
                     # The confirmed step is usually the last one and takes about a second: wait for it, so Sophon says
                     # the outcome once, in its own words, instead of "submitting now" racing the announced result.
@@ -820,17 +815,20 @@ class Gateway:
                             or sophon.SAY_DONE[self.task_lang]
                         )
             else:
-                output = sophon.NO_CONFIRMATION
+                output = say = sophon.NO_CONFIRMATION
             self.release()
         else:
-            output, say, speak = f"没有 {name} 这个工具。", None, True
-        await self.front_send(sophon.tool_result(call_id, output, say=say, speak=speak))
+            output, say = f"没有 {name} 这个工具。", None
+        await self.front_send(sophon.tool_result(call_id, output))
+        if say:
+            await self.front_send(sophon.say(say))
 
     async def sophon_task(self, call_id: str, instruction: str) -> None:
         """The call is answered at once (handed off), so Sophon stays free to hear "确认", "停" or a change of plan;
         the outcome is spoken with sglang.say when the executor finishes."""
         if not instruction:
             await self.front_send(sophon.tool_result(call_id, "没有收到要做的事。"))
+            await self.front_send(sophon.say("没有收到要做的事。"))
             return
         self.pending = asyncio.current_task()
         self.last_answer = self.task_end = None
@@ -848,10 +846,9 @@ class Gateway:
             await self.front_send(
                 sophon.tool_result(
                     call_id,
+                    # Sophon has already said its opening line ("好的，我来搜索…") while it made the call, so the call is
+                    # silent (sophon.SILENT_TOOLS): a reply after the hand-off only repeated it and held the voice for seconds.
                     "已经交给执行器，正在屏幕上操作；进度和结果会由系统播报，不要自己说结果。",
-                    # Sophon has already said its opening line ("好的，我来搜索…") while it made the call; a reply after
-                    # the hand-off only repeated it, or spoke the call itself ("<tool_call>…"), and held the voice for seconds.
-                    speak=False,
                 )
             )
             session = "\n".join(self.session_lines()) or "(nothing yet)"
@@ -882,7 +879,7 @@ class Gateway:
                 waiter.set_result((outcome, finished))
             elif outcome:
                 await self.front_send(
-                    sophon.note(
+                    self.notes.add(
                         f"执行器已完成：{outcome}"
                         if finished
                         else f"执行器停下了，任务没有完成：{outcome}"

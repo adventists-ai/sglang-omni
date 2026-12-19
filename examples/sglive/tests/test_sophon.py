@@ -86,18 +86,29 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
         self.gateway.front = front
 
     def results(self) -> dict[str, dict]:
-        """Each call's answer (function_call_output items): output, and the say / speak that go with it."""
+        """Each call's answer (function_call_output items): output, and the sglang.say sent right after it."""
         results = {}
-        for event in self.sent:
+        for index, event in enumerate(self.sent):
             if event["type"] == "conversation.item.create":
                 item = event["item"]
-                spoken = item.get("sglang") or {}
+                after = self.sent[index + 1 : index + 2]
                 results[item["call_id"]] = {
                     "output": item["output"],
-                    "say": spoken.get("say"),
-                    "speak": spoken.get("speak", True),
+                    "say": (
+                        after[0]["text"]
+                        if after and after[0]["type"] == "sglang.say"
+                        else None
+                    ),
                 }
         return results
+
+    def notes(self) -> list[str]:
+        """What the executor did, as the last line of each instructions update."""
+        return [
+            e["session"]["instructions"].splitlines()[-1]
+            for e in self.sent
+            if e["type"] == "session.update"
+        ]
 
     def says(self) -> list[str]:
         return [e["text"] for e in self.sent if e["type"] == "sglang.say"]
@@ -229,8 +240,7 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
                 "action": {"action": "select", "option": "Large"},
             }
         )
-        notes = [e["text"] for e in self.sent if e["type"] == "sglang.note"]
-        self.assertEqual(notes, ["执行器想选择「Large」，但没有成功"])
+        self.assertEqual(self.notes(), ["执行器想选择「Large」，但没有成功"])
 
     async def test_front_mode_prompt_in_the_request_language(self) -> None:
         with patch.object(sophon, "MODE", "front"):
@@ -263,12 +273,9 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(task, 2)
         result = self.results()["c1"]
         self.assertIn("交给执行器", result["output"])  # handed off at once
-        self.assertIs(
-            result["speak"], False
-        )  # nothing more is said for the hand-off itself
+        self.assertIsNone(result["say"])  # nothing is said for the hand-off itself
         self.assertEqual(self.says()[-1], "名字已经填好了。")
-        notes = [e["text"] for e in self.sent if e["type"] == "sglang.note"]
-        self.assertTrue(any("Ada Lovelace" in n for n in notes), notes)
+        self.assertTrue(any("Ada Lovelace" in n for n in self.notes()), self.notes())
 
     async def test_arguments_as_json_string(self) -> None:
         task = await self.call(
@@ -285,10 +292,10 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
         results = self.results()
         self.assertIn("交给执行器", results["c1"]["output"])
         self.assertEqual(results["c2"]["output"], "已经停下了。")
+        self.assertEqual(results["c2"]["say"], "好的，停下了。")  # said at once
         self.assertEqual(
-            results["c2"]["say"], "好的，停下了。"
-        )  # spoken at once by an engine with DIRECT_TOOLS
-        self.assertEqual(self.says(), [])  # a stopped task announces nothing
+            self.says(), ["好的，停下了。"]
+        )  # a stopped task announces nothing more
         self.assertNotIn("response.cancel", [e["type"] for e in self.sent])
 
     async def test_a_new_task_replaces_the_old_one(self) -> None:
@@ -322,11 +329,11 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("已经做完", output)
                 self.assertTrue(output.endswith(answer))
                 self.assertEqual(self.results()["c2"]["say"], answer)
-                self.assertNotIn(answer, self.says())
+                self.assertEqual(self.says().count(answer), 1)
             else:  # nothing ran: the refusal is the answer, and no "done" is announced
                 self.assertIn("没有执行", output)
-                self.assertIs(
-                    self.results()["c2"]["speak"], False
+                self.assertIsNone(
+                    self.results()["c2"]["say"]
                 )  # Sophon answered "cancel" itself
                 self.assertEqual([t for t in self.says() if "确认" not in t], [])
 
@@ -507,7 +514,13 @@ class SophonEventsTest(unittest.TestCase):
         self.assertEqual(event["type"], "sglang.input_image.append")
         self.assertEqual((event["image"], event["sglang"]), ("AAAA", {"t_ms": 1500.0}))
         self.assertEqual(sophon.say("Done.")["type"], "sglang.say")
-        self.assertEqual(sophon.note("clicked")["type"], "sglang.note")
+        notes = sophon.Notes()
+        for index in range(5):
+            update = notes.add(f"step {index}")
+        self.assertEqual(update["type"], "session.update")
+        self.assertTrue(
+            update["session"]["instructions"].endswith("step 2\nstep 3\nstep 4")
+        )
         update = sophon.session_update("v_a")["session"]
         self.assertEqual(update["type"], "realtime")
         self.assertEqual(update["sglang"]["voice"], "v_a")
@@ -523,8 +536,11 @@ class SophonEventsTest(unittest.TestCase):
                 },
             },
         )
-        silent = sophon.tool_result("c2", "handed off", speak=False)["item"]
-        self.assertEqual(silent["sglang"], {"say": None, "speak": False})
+        engine = sophon.session_update("")["session"]["sglang"].get("engine")
+        if sophon.MODE == "brain":
+            self.assertEqual(engine["silent_tools"], sophon.SILENT_TOOLS)
+        else:
+            self.assertIsNone(engine)
 
 
 if __name__ == "__main__":

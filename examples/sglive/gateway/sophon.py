@@ -1,13 +1,14 @@
 """Sophon-Realtime v2 on SGLive: as the voice (SOPHON_MODE=front) or as the voice and the brain (SOPHON_MODE=brain).
 
 front  The gateway keeps its ASR, router and executor. Sophon is the voice: it hears the user, sees a screen frame every
-       few seconds, and is told what the executor did (sglang.note) so that what it says matches what is done.
+       few seconds, and is told what the executor did (in the session's instructions) so that what it says matches what
+       is done.
 brain  No ASR and no router. Sophon hears the user and decides by calling tools (computer_task, stop_task,
        answer_confirmation); the gateway runs the executor and returns its outcome as the tool result.
 
 Protocol: SGLang-Omni /v1/realtime. Calls come as response.function_call_arguments.done and are answered with a
-function_call_output item; sglang.say speaks a text verbatim, sglang.note tells the model without being spoken, and
-sglang.input_image.append shows it the screen. Point FRONT_WS at an sgl-omni server running Sophon-Realtime v2
+function_call_output item; sglang.say speaks a text verbatim, a session.update of the instructions tells the model
+what the executor did without it being spoken, and sglang.input_image.append shows it the screen. Point FRONT_WS at an sgl-omni server running Sophon-Realtime v2
 (docs/cookbook/sophon_realtime_v2.md), or at the hosted wss://api.adventists.cn/sophon/v1/realtime?model=sophon-realtime-v2
 with SOPHON_API_KEY, which takes the same events.
 """
@@ -127,15 +128,22 @@ def headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
 
 
-# Tools whose result is the answer: their tool_result say is spoken at once, without a second thinking pass.
-DIRECT_TOOLS = ["stop_task", "answer_confirmation"]
+# Tools after whose call Sophon says nothing more: it has already answered while making the call, and the gateway
+# speaks what remains (the result of stop or confirm, the task's outcome) with sglang.say.
+SILENT_TOOLS = ["computer_task", "stop_task", "answer_confirmation"]
+# The newest notes on what the executor did that the model reads with its instructions
+MAX_NOTES = 3
+
+
+def instructions() -> str:
+    return BRAIN_INSTRUCTIONS if MODE == "brain" else FRONT_INSTRUCTIONS
 
 
 def session_update(voice: str = VOICE) -> dict:
     extension: dict = {}
     session: dict = {
         "type": "realtime",
-        "instructions": BRAIN_INSTRUCTIONS if MODE == "brain" else FRONT_INSTRUCTIONS,
+        "instructions": instructions(),
         # The gateway sends the microphone as 16 kHz PCM16 and plays 24 kHz PCM16.
         "audio": {
             "input": {"format": {"type": "audio/pcm", "rate": 16000}},
@@ -145,7 +153,7 @@ def session_update(voice: str = VOICE) -> dict:
     }
     if MODE == "brain":
         session["tools"] = TOOLS
-        extension["engine"] = {"direct_tools": DIRECT_TOOLS}
+        extension["engine"] = {"silent_tools": SILENT_TOOLS}
     if voice:
         extension["voice"] = voice
     return {"type": "session.update", "event_id": "gw-cfg", "session": session}
@@ -160,8 +168,22 @@ def image(jpeg_b64: str, t_ms: float) -> dict:
     }
 
 
-def note(text: str) -> dict:
-    return {"type": "sglang.note", "text": text[:600]}
+class Notes:
+    """What the executor did, told to the model with the session's instructions (never spoken): the newest MAX_NOTES."""
+
+    def __init__(self) -> None:
+        self.items: list[str] = []
+
+    def add(self, text: str) -> dict:
+        """The session.update that gives the model the instructions with this note."""
+        self.items = (self.items + [text[:600]])[-MAX_NOTES:]
+        return {
+            "type": "session.update",
+            "session": {
+                "type": "realtime",
+                "instructions": instructions() + "\n\n" + "\n".join(self.items),
+            },
+        }
 
 
 def say(text: str) -> dict:
@@ -175,25 +197,16 @@ def call_of(event: dict) -> dict | None:
     return None
 
 
-def tool_result(
-    call_id: str,
-    output: str,
-    say: str | None = None,
-    speak: bool = True,
-) -> dict:
-    """say: words to speak verbatim as the call's answer, for the tools in DIRECT_TOOLS, so the answer to "confirm",
-    "cancel" or "stop" is spoken at once instead of after a second thinking pass; for other tools Sophon answers from
-    output as usual. speak=False: nothing more is said for this call (Sophon has already answered it while the call was
-    being made).
-    """
-    item: dict = {
-        "type": "function_call_output",
-        "call_id": call_id,
-        "output": output[:4000],
+def tool_result(call_id: str, output: str) -> dict:
+    """The answer to a call. For the SILENT_TOOLS Sophon says nothing more; what is to be said goes with sglang.say."""
+    return {
+        "type": "conversation.item.create",
+        "item": {
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": output[:4000],
+        },
     }
-    if say or not speak:
-        item["sglang"] = {"say": say[:2000] if say else None, "speak": speak}
-    return {"type": "conversation.item.create", "item": item}
 
 
 def lang_of(text: str) -> str:
@@ -264,7 +277,7 @@ REFUSED = {
     "zh": "已取消这一步，没有执行。用一句很短的话告诉用户已经取消。",
     "en": "This step was cancelled and not carried out. Tell the user in one short sentence that it was cancelled.",
 }
-# Spoken verbatim (tool_result say) when the engine treats the tool as direct.
+# Spoken verbatim (sglang.say) after the call's result.
 SAY_STOPPED = {"zh": "好的，停下了。", "en": "OK, I've stopped."}
 SAY_APPROVED = {
     "zh": "好的。",
