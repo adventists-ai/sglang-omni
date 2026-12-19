@@ -1,7 +1,9 @@
 """Sophon as SGLive's voice and brain (gateway/sophon.py): tool calls, results, stop and confirmation, without any model."""
 
 import asyncio
+import base64
 import json
+import os
 import unittest
 from array import array
 from unittest.mock import AsyncMock, patch
@@ -70,6 +72,7 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
                 sophon, "ANNOUNCE", "all"
             ),  # the outcome as it is; the smart mode has its own tests
             patch.object(server, "Executor", FakeExecutor),
+            patch.dict(os.environ, {"FRONT_HOOKS": "gateway.sophon:SophonFront"}),
         ]
         for p in self.patches:
             p.start()
@@ -77,6 +80,7 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
         FakeExecutor.block, FakeExecutor.after_confirm = False, None
         FakeExecutor.no_done, FakeExecutor.fail = False, None
         self.gateway = server.Gateway()
+        self.hooks = self.gateway.hooks
         await self.gateway.http.aclose()
         self.gateway.tabs = Tabs([AsyncMock()])
         self.gateway.broadcast = AsyncMock()
@@ -115,7 +119,7 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
 
     async def call(self, call_id: str, name: str, arguments: dict) -> asyncio.Task:
         task = asyncio.create_task(
-            self.gateway.on_sophon_call(
+            self.hooks.on_call(
                 {
                     "type": "response.function_call_arguments.done",
                     "call_id": call_id,
@@ -130,6 +134,16 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
         )
         await asyncio.sleep(0.05)
         return task
+
+    def lose_front(self) -> None:
+        """What the gateway does when the front session closes."""
+        self.gateway.front = None
+        self.hooks.on_front_lost()
+
+    async def front_ready(self, front) -> None:
+        """What the gateway does when a new front session is ready."""
+        self.gateway.front = front
+        await self.hooks.on_front_ready()
 
     async def speak(self, chunks_of_silence: int = 6) -> None:
         await self.gateway.on_mic(array("h", [2000] * 2048).tobytes())
@@ -182,7 +196,7 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
             for _ in range(6):
                 await self.gateway.on_mic(bytes(4096))
             self.assertTrue(executor.may_act.is_set())  # no second wait for a decision
-            self.assertIsNone(self.gateway.decide_timer)
+            self.assertIsNone(self.hooks.decide_timer)
             running.cancel()
 
     async def test_a_task_started_while_the_user_talks_waits(self) -> None:
@@ -199,7 +213,7 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
                 await self.gateway.on_mic(bytes(4096))
             # The call came during the words, so it is not the decision on them.
             self.assertFalse(executor.may_act.is_set())
-            self.assertIsNotNone(self.gateway.decide_timer)
+            self.assertIsNotNone(self.hooks.decide_timer)
             stop = await self.call("c2", "stop_task", {})
             await asyncio.wait_for(
                 asyncio.gather(running, stop, return_exceptions=True), 2
@@ -211,17 +225,17 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(sophon, "DECIDE_S", 0.05):
             running = await self.call("c1", "computer_task", {"instruction": "一直填"})
             executor, front = self.gateway.executor, self.gateway.front
-            self.gateway.front_lost()
+            self.lose_front()
             self.assertFalse(executor.may_act.is_set())
             await asyncio.sleep(0.1)
             self.assertFalse(executor.may_act.is_set())
-            await self.gateway.front_ready(front)  # nothing was said meanwhile
+            await self.front_ready(front)  # nothing was said meanwhile
             self.assertTrue(executor.may_act.is_set())
-            self.gateway.front_lost()
+            self.lose_front()
             await self.speak()  # "停" while nobody listens
             await asyncio.sleep(0.1)
             self.assertFalse(executor.may_act.is_set())
-            await self.gateway.front_ready(front)
+            await self.front_ready(front)
             await asyncio.wait_for(asyncio.gather(running, return_exceptions=True), 2)
             self.assertTrue(executor.stopped.is_set())
             self.assertEqual(self.says(), [sophon.SAY_STOPPED_OFFLINE["zh"]])
@@ -386,7 +400,7 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
         for _ in range(5):
             await self.gateway.on_mic(bytes(4096))
         self.assertIsNone(self.gateway.pending)
-        self.assertIsNotNone(self.gateway.last_speech_end)
+        self.assertIsNotNone(self.hooks.last_speech_end)
         self.assertEqual(self.gateway.samples["asr_ms"], [])
 
     async def test_speech_during_a_task_waits_for_the_decision(self) -> None:
@@ -420,30 +434,129 @@ class SophonBrainTest(unittest.IsolatedAsyncioTestCase):
             running.cancel()
 
 
-class VoiceTest(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = SophonBrainTest.asyncSetUp
-    call = SophonBrainTest.call
+class FrontSessionTest(unittest.IsolatedAsyncioTestCase):
+    """The gateway's front loop with the Sophon hooks, against a scripted front session."""
 
-    async def test_a_new_voice_starts_a_new_voice_session(self) -> None:
-        front = self.gateway.front
-        await self.gateway.set_voice("v_chinese_mandarin__gentleman")
-        self.assertEqual(self.gateway.voice, "v_chinese_mandarin__gentleman")
-        front.close.assert_awaited_once()
+    async def test_the_front_loop_goes_through_the_hooks(self) -> None:
+        events = [
+            {"type": "session.updated"},
+            {"type": "session.updated"},  # a note's update: not a new session
+            {"type": "response.output_text.delta", "delta": "On it."},
+            {
+                "type": "response.output_audio.delta",
+                "delta": base64.b64encode(bytes(480)).decode(),
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "c1",
+                "name": "stop_task",
+                "arguments": "{}",
+            },
+        ]
+        sent: list[dict] = []
+
+        class Session:
+            async def send(self, raw: str) -> None:
+                sent.append(json.loads(raw))
+
+            def __aiter__(self):
+                return self.replies()
+
+            async def replies(self):
+                for event in events:
+                    yield json.dumps(event)
+                await asyncio.Event().wait()
+
+        session = Session()
+        connected: list[dict] = []
+
+        class Connect:
+            def __init__(self, url, **options) -> None:
+                connected.append(options)
+
+            async def __aenter__(self):
+                return session
+
+            async def __aexit__(self, *exc) -> None:
+                return None
+
+        with (
+            patch.dict(os.environ, {"FRONT_HOOKS": "gateway.sophon:SophonFront"}),
+            patch.object(sophon, "MODE", "brain"),
+            patch.object(sophon, "API_KEY", "k"),
+            patch.object(server.websockets, "connect", Connect),
+        ):
+            gateway = server.Gateway()
+            await gateway.http.aclose()
+            gateway.clients.add(AsyncMock())
+            gateway.broadcast = AsyncMock()
+            gateway.hooks.on_front_ready = AsyncMock()
+            loop = asyncio.create_task(gateway.front_loop())
+            await asyncio.sleep(0.1)
+            loop.cancel()
+            gateway.hooks.audio.task.cancel()
+            await asyncio.gather(loop, return_exceptions=True)
         self.assertEqual(
-            sophon.session_update(self.gateway.voice)["session"]["sglang"]["voice"],
-            "v_chinese_mandarin__gentleman",
+            connected[0]["additional_headers"], {"Authorization": "Bearer k"}
+        )
+        self.assertEqual(sent[0]["session"]["tools"], sophon.TOOLS)
+        gateway.hooks.on_front_ready.assert_awaited_once()
+        broadcast = [c.args[0] for c in gateway.broadcast.call_args_list]
+        self.assertIn({"type": "front_text", "text": "On it."}, broadcast)
+        self.assertIn("front_audio", [e["type"] for e in broadcast])
+        self.assertIn(
+            {
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "function_call_output",
+                    "call_id": "c1",
+                    "output": "已经停下了。",
+                },
+            },
+            [{k: v for k, v in e.items() if k != "event_id"} for e in sent],
         )
 
-    async def test_an_unknown_voice_or_a_running_task_keeps_the_voice(self) -> None:
-        front = self.gateway.front
-        await self.gateway.set_voice("v_somebody_else")
-        self.assertEqual(self.gateway.voice, sophon.VOICE)
-        FakeExecutor.block = True
-        await self.call("c1", "computer_task", {"instruction": "open the page"})
-        await self.gateway.set_voice("v_chinese_mandarin__gentleman")
-        self.assertEqual(self.gateway.voice, sophon.VOICE)
-        front.close.assert_not_awaited()
-        await self.gateway.stop("button")
+    async def test_a_stop_cancels_the_reply_only_in_front_mode(self) -> None:
+        for mode, cancels in (("front", True), ("brain", False)):
+            with (
+                patch.dict(os.environ, {"FRONT_HOOKS": "gateway.sophon:SophonFront"}),
+                patch.object(sophon, "MODE", mode),
+            ):
+                gateway = server.Gateway()
+                await gateway.http.aclose()
+                gateway.broadcast = AsyncMock()
+                gateway.front = AsyncMock()
+                await gateway.stop("button")
+                sent = [
+                    json.loads(c.args[0])["type"]
+                    for c in gateway.front.send.call_args_list
+                ]
+                self.assertEqual("response.cancel" in sent, cancels, mode)
+
+
+class AudioPacerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_audio_reaches_the_page_just_ahead_and_a_cancel_drops_the_rest(
+        self,
+    ) -> None:
+        passed: list[float] = []
+
+        async def send(event: dict) -> None:
+            passed.append(asyncio.get_running_loop().time())
+
+        chunk = base64.b64encode(bytes(2 * 2400)).decode()  # 0.1 s at 24 kHz
+        with patch.object(sophon, "AUDIO_LEAD_S", 0.15):
+            pacer = sophon.AudioPacer(send)
+            start = asyncio.get_running_loop().time()
+            for _ in range(10):  # one second, sent at once by the engine
+                pacer.put(chunk)
+            await asyncio.sleep(0.3)
+            pacer.clear()  # the user spoke over it
+            await asyncio.sleep(0.3)
+            pacer.task.cancel()
+        # About lead + elapsed time was passed on, not the whole second.
+        self.assertLessEqual(len(passed), 6)
+        self.assertGreaterEqual(len(passed), 3)
+        self.assertLess(passed[-1] - start, 0.35)
 
 
 class AnnouncementTest(unittest.TestCase):
@@ -500,19 +613,8 @@ class SophonEventsTest(unittest.TestCase):
         with patch.object(sophon, "MODE", "front"):
             self.assertNotIn("tools", sophon.session_update()["session"])
 
-    def test_voice_list(self) -> None:
-        voices = sophon.parse_voices("=Default, v_a=A ,v_b,v_a=again,", "v_c")
-        self.assertEqual(
-            voices, [("v_c", "v_c"), ("", "Default"), ("v_a", "A"), ("v_b", "v_b")]
-        )
-        self.assertEqual(sophon.parse_voices("v_a=A", "")[0], ("", "Default"))
-        self.assertIn(("", "Default"), sophon.parse_voices(sophon.DEFAULT_VOICES))
-        self.assertNotIn("voice", sophon.session_update("")["session"]["sglang"])
-
     def test_events_are_those_of_sglang_omni(self) -> None:
-        event = sophon.image("AAAA", 1500.0)
-        self.assertEqual(event["type"], "sglang.input_image.append")
-        self.assertEqual((event["image"], event["sglang"]), ("AAAA", {"t_ms": 1500.0}))
+        self.assertNotIn("voice", sophon.session_update("")["session"]["sglang"])
         self.assertEqual(sophon.say("Done.")["type"], "sglang.say")
         notes = sophon.Notes()
         for index in range(5):

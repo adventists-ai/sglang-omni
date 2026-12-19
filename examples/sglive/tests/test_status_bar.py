@@ -94,12 +94,6 @@ def test_the_voice_line_follows_what_is_heard(events: list[dict], voice: str) ->
             "✓ Mail sent.",
         ),
         ([LOOK, {"type": "done", "answer": ""}], Phase.IDLE, "✓ Done"),
-        # A task Sophon hands over (SOPHON_MODE) is a screen task: its steps show as progress.
-        (
-            [{**LOOK, "route": "sophon"}, CLICK],
-            Phase.WORKING,
-            "Step 3 · click Send",
-        ),
         # A request the router resolved by itself is over once its one action is shown: no done event follows it.
         (
             [

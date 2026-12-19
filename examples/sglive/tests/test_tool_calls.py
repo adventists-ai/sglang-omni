@@ -438,39 +438,6 @@ class ToolCallTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Enter", str(page.keyboard.press.await_args_list))
         self.assertIn("SKIPPED: the page changed", seen[1])
 
-    def test_a_placeholder_name_is_no_name(self) -> None:
-        self.assertEqual(executor.parse_action("click 535 953 NAME")["element"], "")
-        self.assertEqual(executor.parse_action("click 535 953 Send")["element"], "Send")
-
-    async def test_a_risky_click_is_named_by_the_page(self) -> None:
-        """The confirmation prompt names the button under the click, not an empty or placeholder name."""
-        page = AsyncMock()
-        page.evaluate.return_value = "  Send \n"
-        agent = Executor(
-            "https://example.org/v1", "test", Tabs([page]), AsyncMock(), AsyncMock()
-        )
-        agent.image_size = (1280, 800)
-        action = executor.parse_action("click 535 953 NAME")
-        with (
-            patch.object(executor, "DESKTOP", False),
-            patch.object(executor, "MACOS", False),
-        ):
-            self.assertTrue(await agent.is_risky(action))
-        self.assertEqual(action["element"], "Send")
-
-    async def test_a_select_without_a_dropdown_is_a_failed_call(self) -> None:
-        """A select aimed at a text field fails like any call the model can correct, instead of ending the task."""
-        page = AsyncMock()
-        handle = AsyncMock()
-        handle.as_element = lambda: None
-        page.evaluate_handle.return_value = handle
-        agent = Executor(
-            "https://example.org/v1", "test", Tabs([page]), AsyncMock(), AsyncMock()
-        )
-        agent.image_size = (1280, 800)
-        with self.assertRaisesRegex(PlaywrightError, "no dropdown"):
-            await agent.execute(executor.parse_action("select 400 500 12:30"))
-
     async def test_an_unreadable_line_is_shown_to_the_model(self) -> None:
         """A line such as "click X Y Send" used to end the task with a ValueError; the model now gets another turn."""
         page = AsyncMock()
@@ -497,4 +464,4 @@ class ToolCallTest(unittest.IsolatedAsyncioTestCase):
         ):
             result = await agent.run("Send it")
         self.assertEqual(result, "finished")
-        self.assertIn("UNREADABLE LINE", seen[1])
+        self.assertIn("UNREADABLE (", seen[1])

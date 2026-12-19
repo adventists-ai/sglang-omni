@@ -23,7 +23,7 @@ import httpx
 import websockets
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
-from gateway import sophon
+from gateway import front_hooks
 from gateway.bar import BarProcess
 from gateway.executor import DESKTOP, IGNORED, MACOS, VIEWPORT, Executor, Tabs
 from gateway.memory import EventKind, SessionMemory
@@ -108,32 +108,9 @@ class Gateway:
         self.pending_confirm: asyncio.Future | None = None
         self.front = None
         self.front_task = None
-        self.voice = sophon.VOICE  # the voice the page chose (Sophon modes)
-        self.notes = sophon.Notes()  # what the executor did, told to the voice session
         self.front_seq = 0
         self.mic_ms = 0.0
-        # Sophon (gateway/sophon.py): end of the last utterance, the executor's last answer, progress-note pacing.
-        self.last_speech_end: float | None = None
-        self.last_answer: str | None = None
-        self.note_throttle = sophon.Throttle(sophon.NOTE_PERIOD_S)
-        self.task_refused = False  # the user said no to the running task's confirmation
-        self.outcome_waiter: asyncio.Future | None = (
-            None  # set while a confirmation's tool result waits for the outcome
-        )
-        self.task_lang = "zh"  # language of the running task's instruction, for the prompts the gateway speaks itself
-        self.decide_timer: asyncio.TimerHandle | None = None
-        # brain: Sophon called a tool since the user last started to speak.
-        self.decided = False
-        # How the executor ended the task: "done" or "declined" (its last event), None for neither.
-        self.task_end: str | None = None
-        # brain: the user spoke while the voice was disconnected.
-        self.heard_offline = False
-        # What Sophon said, as (time, text) pieces: an outcome that only repeats it (or the request) is not said again.
-        self.voice_log: collections.deque[tuple[float, str]] = collections.deque(
-            maxlen=400
-        )
-        self.task_instruction = ""
-        self.task_said_from = 0.0
+        self.hooks = front_hooks.load(self)
         self.http = httpx.AsyncClient(timeout=60)
         self.speech: list[bytes] = []
         self.preroll: collections.deque[bytes] = collections.deque(maxlen=2)
@@ -217,41 +194,14 @@ class Gateway:
             event = {**event, "summary": self.summary()}
         elif event["type"] == "done":
             self.memory.record(EventKind.RESULT, event["answer"][:200])
-            self.last_answer = event["answer"]
-            self.task_end = "done"
-        elif event["type"] == "declined":
-            self.task_end = "declined"
-        if sophon.MODE and self.front:
-            # What the executor really did reaches the voice, so it does not narrate a guess.
-            if event["type"] == "action" and self.note_throttle.ready():
-                # A failed call is reported as tried, not as done.
-                await self.front_send(
-                    self.notes.add(
-                        f"执行器想{sophon.describe(event['action'], done=False)}，但没有成功"
-                        if event.get("failed")
-                        else "执行器刚刚" + sophon.describe(event["action"])
-                    )
-                )
-            elif event["type"] == "done" and sophon.MODE == "front" and event["answer"]:
-                text = sophon.announcement(
-                    event["answer"],
-                    True,
-                    self.task_lang,
-                    self.task_text or "",
-                    self.said_since(self.task_said_from),
-                )
-                if text:
-                    await self.front_send(sophon.say(text))
+        await self.hooks.on_executor_event(event)
         if event["type"] != "frame":
             await self.broadcast(event)
 
     async def ask_confirm(self, action: dict) -> bool:
         self.pending_confirm = asyncio.get_running_loop().create_future()
         self.confirmation_id += 1
-        if sophon.MODE and self.front:
-            await self.front_send(
-                sophon.say(sophon.confirm_prompt(action, self.task_lang))
-            )
+        await self.hooks.on_confirm_request(action)
         try:
             await self.broadcast(
                 {
@@ -301,7 +251,7 @@ class Gateway:
         if self.dictating and reason != "superseded":
             self.dictating = False
             await self.broadcast({"type": "dictation", "on": False})
-        if self.front and sophon.MODE != "brain":
+        if self.front and self.hooks.cancel_on_stop:
             await self.front_send({"type": "response.cancel"})
         await self.broadcast(
             {
@@ -325,14 +275,13 @@ class Gateway:
             self.executor.may_act.clear()
 
     def release(self) -> None:
-        if sophon.MODE == "brain" and self.front is None:
-            return  # only the voice hears "stop" in this mode: the task waits until it is back
-        if self.executor and not self.speech and not self.pending:
+        if (
+            self.executor
+            and not self.speech
+            and not self.pending
+            and self.hooks.may_release()
+        ):
             self.executor.may_act.set()
-
-    def decide_timeout(self) -> None:
-        self.decide_timer = None
-        self.release()
 
     def start_text(self, text: str, received: float) -> None:
         self.hold()
@@ -351,9 +300,7 @@ class Gateway:
             if self.pending is not asyncio.current_task():
                 raise asyncio.CancelledError
         self.task, self.task_text = asyncio.current_task(), text
-        # The confirmation question is spoken in the request's language.
-        self.task_lang = sophon.lang_of(text)
-        self.task_said_from = (since or time.perf_counter()) - 1.0
+        self.hooks.on_task(text, since)
         self.task_target = self.input_target, self.input_focus
         self.pending = None
         self.speech_end, self.last_action_t = since, None
@@ -536,7 +483,7 @@ class Gateway:
                 }
             )
             self.front_seq += 1
-            # The voice session's audio timeline: a frame is placed on it by the audio sent so far.
+            # A frame's t_ms is on the front session's timeline: only the audio it was sent counts.
             self.mic_ms += seconds * 1000
         samples = array("h", pcm)
         rms = (sum(sample * sample for sample in samples) / max(1, len(samples))) ** 0.5
@@ -544,14 +491,7 @@ class Gateway:
             starting = not self.speech
             if starting:
                 self.hold()
-                self.decided = False
-                if (
-                    sophon.MODE == "brain"
-                    and self.front is None
-                    and self.task
-                    and not self.task.done()
-                ):
-                    self.heard_offline = True
+                self.hooks.on_speech_start()
                 # Note (Jiaxin Deng): a word starts quieter than its loudest part; without the chunks just before it,
                 # "停" lost its t and was heard as "赢".
                 self.speech = list(self.preroll)
@@ -569,16 +509,11 @@ class Gateway:
             self.speech.append(pcm)
             self.silence_s += seconds
             spoken_s = len(self.speech) * seconds - self.silence_s
-            if sophon.MODE == "brain":
-                # Sophon hears the audio itself: no transcript, no routing; the VAD only pauses the executor and times the turn.
-                if (
-                    self.silence_s >= VAD_EARLY_S
-                    and spoken_s >= 0.1
-                    and self.utterance_final is None
-                ):
-                    self.last_speech_end = time.perf_counter() - self.silence_s
-                    self.utterance_final = asyncio.Event()
             # Note (Jiaxin Deng): a spoken "停" can be a single 128 ms chunk; a longer minimum dropped it unheard.
+            if self.hooks.hears_user:
+                # The front heard the words itself: no transcript and no routing.
+                if self.silence_s >= VAD_EARLY_S and spoken_s >= 0.1:
+                    self.hooks.on_utterance_end(time.perf_counter() - self.silence_s)
             elif self.silence_s >= VAD_EARLY_S and not self.pending and spoken_s >= 0.1:
                 self.utterance_final = asyncio.Event()
                 # Latencies are measured from the true end of speech, not from the end of the silence.
@@ -592,21 +527,11 @@ class Gateway:
             if self.silence_s >= VAD_SILENCE_S:
                 self.speech = []
                 self.preroll.clear()
-                if sophon.MODE == "brain":
-                    self.utterance_final = None
-                    if self.task and not self.task.done() and not self.decided:
-                        # Words spoken during a task may be "停" or a change of plan: the executor waits for Sophon's decision.
-                        # Sophon often decides before this silence has passed; then the step goes on at once.
-                        if self.decide_timer:
-                            self.decide_timer.cancel()
-                        self.decide_timer = asyncio.get_running_loop().call_later(
-                            sophon.DECIDE_S, self.decide_timeout
-                        )
-                        return
                 if self.pending:
                     self.utterance_final.set()
                     if self.pending.done():
                         self.pending = None
+                self.hooks.on_speech_end()
                 self.release()
                 await self.broadcast({"type": "speech_stopped"})
 
@@ -616,55 +541,9 @@ class Gateway:
                 json.dumps({"event_id": f"gw-{time.monotonic_ns()}", **event})
             )
         except Exception as exc:
-            self.front_lost()
+            self.front = None
+            self.hooks.on_front_lost()
             await self.broadcast({"type": "error", "message": f"front closed: {exc}"})
-
-    def front_lost(self) -> None:
-        self.front = None
-        if (
-            sophon.MODE == "brain"
-            and self.executor
-            and self.task
-            and not self.task.done()
-        ):
-            # Only the voice hears "stop" in this mode: the task waits until it is back. Words not yet decided on were
-            # heard by the lost session only.
-            self.executor.may_act.clear()
-            if self.decide_timer or self.speech:
-                self.heard_offline = True
-
-    async def front_ready(self, front) -> None:
-        self.front = front
-        await self.broadcast({"type": "front_ready"})
-        if sophon.MODE == "brain" and self.task and not self.task.done():
-            if self.heard_offline:
-                # The user spoke while nobody listened, perhaps "stop": stopping is the safe side.
-                await self.stop("front_lost")
-                await self.front_send(
-                    sophon.say(sophon.SAY_STOPPED_OFFLINE[self.task_lang])
-                )
-            else:
-                self.release()
-        self.heard_offline = False
-
-    async def set_voice(self, voice: str) -> None:
-        """The page picked another voice: the voice session starts again with it."""
-        if not sophon.MODE or voice == self.voice:
-            return
-        if voice not in (name for name, _ in sophon.VOICES):
-            await self.broadcast(
-                {"type": "error", "message": f"unknown voice {voice!r}"}
-            )
-        elif self.task and not self.task.done():
-            # A new voice session would not know the running task's call.
-            await self.broadcast(
-                {"type": "error", "message": "the voice changes once the task ends"}
-            )
-        else:
-            self.voice = voice
-            if self.front:
-                await self.front.close()  # front_loop connects again with the new voice
-        await self.broadcast({"type": "voice", "current": self.voice})
 
     async def close_front(self) -> None:
         if self.front_task:
@@ -683,50 +562,35 @@ class Gateway:
                 continue
             try:
                 async with websockets.connect(
-                    FRONT_WS, max_size=None, additional_headers=sophon.headers()
+                    FRONT_WS, max_size=None, **self.hooks.connect_options()
                 ) as front:
-                    self.notes = sophon.Notes()
                     await front.send(
                         json.dumps(
-                            (
-                                sophon.session_update(self.voice)
-                                if sophon.MODE
-                                else {
-                                    "type": "session.update",
-                                    "event_id": "gw-cfg",
-                                    "session": {
-                                        "instructions": FRONT_INSTRUCTIONS,
-                                        "sglang": {"max_slice_nums": 1},
-                                    },
-                                }
-                            ),
-                            ensure_ascii=False,
+                            self.hooks.session_update()
+                            or {
+                                "type": "session.update",
+                                "event_id": "gw-cfg",
+                                "session": {
+                                    "instructions": FRONT_INSTRUCTIONS,
+                                    "sglang": {"max_slice_nums": 1},
+                                },
+                            }
                         )
                     )
                     async for raw in front:
                         event = json.loads(raw)
                         kind = event.get("type", "")
+                        if await self.hooks.on_front_event(event):
+                            continue
                         if kind == "session.updated" and self.front is not front:
-                            # Only the first: a note updates the session's instructions too.
-                            await self.front_ready(front)
+                            self.front = front
+                            await self.broadcast({"type": "front_ready"})
+                            await self.hooks.on_front_ready()
                         elif kind == "response.output_audio.delta":
                             await self.broadcast(
                                 {"type": "front_audio", "pcm": event["delta"]}
                             )
-                        elif (
-                            kind == "response.done"
-                            and (event.get("response") or {}).get("status")
-                            == "cancelled"
-                        ):
-                            # The voice was interrupted (the user spoke over it). Its audio arrives faster than real time, so
-                            # seconds of it can still be queued in the browser: drop them, as Realtime clients do.
-                            await self.broadcast({"type": "front_audio_clear"})
-                        elif sophon.call_of(event) is not None:
-                            asyncio.create_task(self.on_sophon_call(event))
-                        elif kind == "response.output_audio_transcript.delta" or (
-                            sophon.MODE and kind == "response.output_text.delta"
-                        ):
-                            self.voice_log.append((time.perf_counter(), event["delta"]))
+                        elif kind == "response.output_audio_transcript.delta":
                             await self.broadcast(
                                 {"type": "front_text", "text": event["delta"]}
                             )
@@ -738,178 +602,12 @@ class Gateway:
                 await self.broadcast(
                     {"type": "error", "message": f"front: {type(exc).__name__}: {exc}"}
                 )
-            # A closed front session (for example context_exhausted) is replaced; the task goes on, except in brain mode,
-            # where it waits for the new session (front_lost).
-            self.front_lost()
+            # A closed front session (for example context_exhausted) is replaced; the executor and its task are untouched.
+            self.front = None
+            self.hooks.on_front_lost()
             self.front_seq = 0
             self.mic_ms = 0.0
             await asyncio.sleep(1)
-
-    async def on_sophon_call(self, event: dict) -> None:
-        """SOPHON_MODE=brain: Sophon decided what the user wants; every call gets exactly one final result."""
-        call_id, name = event.get("call_id", ""), event.get("name", "")
-        args = event.get("arguments") or {}
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except ValueError:
-                args = {"instruction": args}
-        await self.broadcast({"type": "sophon_call", "name": name, "arguments": args})
-        # A call made while the user is still talking answers what was said before; one made in the silence after the
-        # words (Sophon often answers before VAD_SILENCE_S has passed) is the decision on them.
-        self.decided = self.silence_s > 0 or not self.speech
-        if self.decide_timer:
-            self.decide_timer.cancel()
-            self.decide_timer = None
-        if name == "computer_task":
-            try:
-                await self.sophon_task(
-                    call_id, str(args.get("instruction", "")).strip()
-                )
-            except asyncio.CancelledError:
-                pass
-            return
-        if name == "stop_task":
-            await self.stop("voice", self.last_speech_end)
-            output, say = "已经停下了。", sophon.SAY_STOPPED[self.task_lang]
-        elif name == "answer_confirmation":
-            approve = bool(args.get("approve"))
-            say = None
-            if self.pending_confirm and not self.pending_confirm.done():
-                self.pending_confirm.set_result(approve)
-                self.task_refused = not approve
-                output = (sophon.APPROVED if approve else sophon.REFUSED)[
-                    self.task_lang
-                ]
-                # "cancel": Sophon already answers it while it makes the call ("Understood, I won't submit it"), so the
-                # result adds nothing spoken (otherwise the user hears "Understood…" and then "OK, I won't do that").
-                say = sophon.SAY_APPROVED[self.task_lang] if approve else None
-                if approve and self.task and not self.task.done():
-                    # The confirmed step is usually the last one and takes about a second: wait for it, so Sophon says
-                    # the outcome once, in its own words, instead of "submitting now" racing the announced result.
-                    self.outcome_waiter = asyncio.get_running_loop().create_future()
-                    self.release()
-                    try:
-                        outcome, finished = await asyncio.wait_for(
-                            asyncio.shield(self.outcome_waiter), sophon.CONFIRM_WAIT_S
-                        )
-                    except asyncio.TimeoutError:
-                        # Still running: the outcome is announced when it comes.
-                        outcome, finished = None, False
-                    self.outcome_waiter = None
-                    if outcome:
-                        prefix = (
-                            sophon.APPROVED_DONE
-                            if finished
-                            else sophon.APPROVED_NOT_DONE
-                        )
-                        output = prefix[self.task_lang] + outcome
-                        say = (
-                            sophon.announcement(
-                                outcome,
-                                finished,
-                                self.task_lang,
-                                self.task_instruction,
-                                self.said_since(self.task_said_from),
-                            )
-                            or sophon.SAY_DONE[self.task_lang]
-                        )
-            else:
-                output = say = sophon.NO_CONFIRMATION
-            self.release()
-        else:
-            output, say = f"没有 {name} 这个工具。", None
-        await self.front_send(sophon.tool_result(call_id, output))
-        if say:
-            await self.front_send(sophon.say(say))
-
-    async def sophon_task(self, call_id: str, instruction: str) -> None:
-        """The call is answered at once (handed off), so Sophon stays free to hear "确认", "停" or a change of plan;
-        the outcome is spoken with sglang.say when the executor finishes."""
-        if not instruction:
-            await self.front_send(sophon.tool_result(call_id, "没有收到要做的事。"))
-            await self.front_send(sophon.say("没有收到要做的事。"))
-            return
-        self.pending = asyncio.current_task()
-        self.last_answer = self.task_end = None
-        self.task_lang = sophon.lang_of(instruction)
-        self.task_instruction = instruction
-        # Sophon's acknowledgement starts after the request's end, before or while the call is made.
-        self.task_said_from = (self.last_speech_end or time.perf_counter()) - 1.0
-        self.task_refused = False
-        outcome, finished = None, False
-        try:
-            await self.begin_task(instruction, self.last_speech_end, vision=True)
-            if self.speech:
-                # The user is talking (it may be "停"): the new task waits for the decision on those words too.
-                self.executor.may_act.clear()
-            await self.front_send(
-                sophon.tool_result(
-                    call_id,
-                    # Sophon has already said its opening line ("好的，我来搜索…") while it made the call, so the call is
-                    # silent (sophon.SILENT_TOOLS): a reply after the hand-off only repeated it and held the voice for seconds.
-                    "已经交给执行器，正在屏幕上操作；进度和结果会由系统播报，不要自己说结果。",
-                )
-            )
-            session = "\n".join(self.session_lines()) or "(nothing yet)"
-            self.memory.record(EventKind.INSTRUCTION, instruction)
-            await self.broadcast(
-                {"type": "task", "text": instruction, "route": "sophon"}
-            )
-            task = f'Session so far:\n{session}\nThe user now asks: "{instruction}"\n(If this revises or continues an earlier request, carry on from the current state of the screen.)'
-            await self.executor.run(task)
-            outcome, finished = self.task_outcome()
-        except asyncio.CancelledError:
-            outcome = (
-                None  # stopped or replaced: the stop or the new task speaks for itself
-            )
-            raise
-        except Exception as exc:
-            outcome = sophon.SAY_FAILED[self.task_lang]
-            await self.broadcast(
-                {"type": "error", "message": f"{type(exc).__name__}: {exc}"}
-            )
-        finally:
-            if self.pending is asyncio.current_task():
-                self.pending = None
-                self.release()
-            waiter, self.outcome_waiter = self.outcome_waiter, None
-            if waiter and not waiter.done():
-                # The confirmation's tool result carries it (or, if None, nothing is said).
-                waiter.set_result((outcome, finished))
-            elif outcome:
-                await self.front_send(
-                    self.notes.add(
-                        f"执行器已完成：{outcome}"
-                        if finished
-                        else f"执行器停下了，任务没有完成：{outcome}"
-                    )
-                )
-                text = sophon.announcement(
-                    outcome,
-                    finished,
-                    self.task_lang,
-                    instruction,
-                    self.said_since(self.task_said_from),
-                )
-                if text:
-                    await self.front_send(sophon.say(text))
-
-    def said_since(self, t: float) -> str:
-        """What Sophon said since perf_counter time t."""
-        return "".join(text for at, text in self.voice_log if at >= t)
-
-    def task_outcome(self) -> tuple[str | None, bool]:
-        """What to say when the executor returns, and whether the task finished. run() also returns without a done event,
-        at the step limit and after a confirmation refused in the page; neither is announced as done.
-        """
-        if self.task_refused:
-            return None, False  # refused by voice: Sophon already told the user
-        if self.task_end == "done":
-            return self.last_answer or sophon.SAY_DONE[self.task_lang], True
-        if self.task_end == "declined":
-            return sophon.SAY_DECLINED[self.task_lang], False
-        return sophon.SAY_UNFINISHED[self.task_lang], False
 
     async def frame_loop(self) -> None:
         last_front = 0.0
@@ -937,9 +635,7 @@ class Gateway:
             if self.front and time.monotonic() - last_front >= FRONT_FRAME_PERIOD_S:
                 last_front = time.monotonic()
                 await self.front_send(
-                    sophon.image(encoded, self.mic_ms)
-                    if sophon.MODE
-                    else {
+                    {
                         "type": "sglang.input_image.append",
                         "image": encoded,
                         "sglang": {"t_ms": self.mic_ms},
@@ -1069,16 +765,6 @@ async def client_socket(socket: WebSocket) -> None:
     try:
         await socket.accept()
         gateway.clients.add(socket)
-        if sophon.MODE:
-            await socket.send_json(
-                {
-                    "type": "voices",
-                    "voices": [
-                        {"name": name, "label": label} for name, label in sophon.VOICES
-                    ],
-                    "current": gateway.voice,
-                }
-            )
         if FRONT_WS and gateway.front_task is None:
             gateway.front_task = asyncio.create_task(gateway.front_loop())
         while True:
@@ -1101,8 +787,6 @@ async def client_socket(socket: WebSocket) -> None:
                     gateway.pending_confirm.set_result(event.get("ok") is True)
                 elif event["type"] == "text":
                     gateway.start_text(event["text"], received)
-                elif event["type"] == "voice":
-                    await gateway.set_voice(str(event.get("voice", "")))
                 elif event["type"] == "goto" and not DESKTOP:
                     await gateway.tabs.page.goto(event["url"])
     except WebSocketDisconnect:

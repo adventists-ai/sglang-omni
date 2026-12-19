@@ -25,7 +25,6 @@
 <div id="side">
   <button id="stop">■ 急停 STOP (Esc)</button>
   <div><button id="mic">🎤 开始对话</button> <span id="status">未连接</span></div>
-  <label id="voicebox" hidden>音色 Voice <select id="voice"></select></label>
   <form id="textform"><input id="text" placeholder="或者输入文字指令后回车"></form>
   <div id="confirm"><div id="confirmText"></div><button id="yes">确认</button> <button id="no">取消</button></div>
   <div class="box"><b>任务</b> <span id="task">—</span></div>
@@ -38,7 +37,7 @@ const $ = (id) => document.getElementById(id);
 const ws = new WebSocket(`ws://${location.host}/ws`);
 ws.binaryType = "arraybuffer";
 const overlay = $("overlay").getContext("2d");
-let marks = [], playCtx = null, playAt = 0, playing = [], confirmationId;
+let marks = [], playCtx = null, playAt = 0, confirmationId;
 $("screen").onload = () => {
   const { naturalWidth: width, naturalHeight: height } = $("screen");
   if (overlay.canvas.width !== width || overlay.canvas.height !== height) {
@@ -75,13 +74,6 @@ function playPcm(b64) {
   buffer.getChannelData(0).set(Float32Array.from(pcm, (v) => v / 32768));
   const source = playCtx.createBufferSource(); source.buffer = buffer; source.connect(playCtx.destination);
   playAt = Math.max(playAt, playCtx.currentTime); source.start(playAt); playAt += buffer.duration;
-  playing.push(source); source.onended = () => { playing = playing.filter((x) => x !== source); };
-}
-
-function clearPcm() {
-  // the voice was interrupted: stop what is playing and drop what is queued
-  playing.forEach((source) => { try { source.stop(); } catch (e) {} });
-  playing = []; if (playCtx) playAt = playCtx.currentTime;
 }
 
 function showMetrics(summary) {
@@ -99,7 +91,6 @@ ws.onmessage = (message) => {
     return;
   }
   if (e.type === "front_audio") { playPcm(e.pcm); return; }
-  if (e.type === "front_audio_clear") { clearPcm(); return; }
   if (e.type === "front_text") { caption(e.text, "front"); return; }
   if (e.type === "user_text" && !e.partial) caption("你: " + e.text, "you");
   if (e.type === "task") $("task").textContent = e.text;
@@ -120,19 +111,12 @@ ws.onmessage = (message) => {
   if (e.type === "done") { $("task").textContent = "— (完成)"; log("done: " + e.answer); if (e.answer) caption(e.answer, "front"); }
   if (e.type === "error") log(e.message, "err");
   if (e.type === "front_ready") $("status").textContent = "前台模型就绪";
-  if (e.type === "voices") {
-    $("voice").innerHTML = "";
-    e.voices.forEach((v) => $("voice").add(new Option(v.label, v.name)));
-    $("voicebox").hidden = false;
-  }
-  if (e.type === "voices" || e.type === "voice") $("voice").value = e.current;
 };
 
 $("stop").onclick = stopAll;
 addEventListener("keydown", (e) => { if (e.key === "Escape") stopAll(); });
 $("yes").onclick = () => { ws.send(JSON.stringify({ type: "confirm", id: confirmationId, ok: true })); $("confirm").style.display = "none"; };
 $("no").onclick = () => { ws.send(JSON.stringify({ type: "confirm", id: confirmationId, ok: false })); $("confirm").style.display = "none"; };
-$("voice").onchange = () => ws.send(JSON.stringify({ type: "voice", voice: $("voice").value }));
 $("textform").onsubmit = (e) => { e.preventDefault(); ws.send(JSON.stringify({ type: "text", text: $("text").value })); $("text").value = ""; };
 
 $("mic").onclick = async () => {
